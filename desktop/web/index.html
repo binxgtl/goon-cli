@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">
+<title>Goon Studio</title><link rel="icon" href="/mark.svg" type="image/svg+xml"><link rel="stylesheet" href="/studio.css"><script src="/studio.js" defer></script>
+</head>
+<body>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol><symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 13a5 5 0 0 1-5 5H9l-5 3v-6a5 5 0 0 1-1-3V8a5 5 0 0 1 5-5h7a5 5 0 0 1 5 5z"/></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol><symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+<symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h7m5 0h4M4 17h3m5 0h8"/><circle cx="13.5" cy="7" r="2.5"/><circle cx="9.5" cy="17" r="2.5"/></symbol><symbol id="i-chevron" viewBox="0 0 24 24"><path d="m8 10 4 4 4-4"/></symbol><symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.7"/><rect x="14" y="3" width="7" height="7" rx="1.7"/><rect x="3" y="14" width="7" height="7" rx="1.7"/><rect x="14" y="14" width="7" height="7" rx="1.7"/></symbol>
+<symbol id="i-route" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="6" cy="19" r="2"/><path d="M6 7v10m0-4c0-5 12 2 12-5"/></symbol><symbol id="i-check" viewBox="0 0 24 24"><path d="m8 12 3 3 6-7"/><path d="M20 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h9"/></symbol>
+<symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol><symbol id="i-up" viewBox="0 0 24 24"><path d="M12 20V4m-6 6 6-6 6 6"/></symbol><symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol><symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12m0-12L6 18"/></symbol><symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></symbol>
+<symbol id="i-link" viewBox="0 0 24 24"><path d="m16 8 1-1a3 3 0 0 0-4-4l-4 4a3 3 0 0 0 0 4m-1 5-1 1a3 3 0 0 0 4 4l4-4a3 3 0 0 0 0-4M8 16l8-8"/></symbol><symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h1"/></symbol><symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol><symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19"/></symbol><symbol id="i-key" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 10h.1m4 0h.1m4 0h.1m4 0h.1M8 15h8"/></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.7" cy="10.7" r="5.7"/><path d="m15 15 4.5 4.5"/></symbol>
+<symbol id="i-command" viewBox="0 0 24 24"><path d="m6 7 5 5-5 5m8 0h5"/></symbol>
+</defs></svg>
+<div class="app">
+ <button class="scrim" id="scrim" aria-label="Đóng thanh bên" hidden></button>
+ <aside class="rail" id="rail" aria-label="Quản lý phiên">
+  <div class="brand">
+    <img src="/mark.svg" width="34" height="34" alt="">
+    <strong>goon<span>.</span> <small>STUDIO</small></strong>
+  </div>
+  <button class="new-session" id="newSession" type="button" aria-keyshortcuts="Alt+n">
+    <svg aria-hidden="true"><use href="#i-plus"/></svg>Phiên mới <kbd class="shortcut" aria-hidden="true">Alt N</kbd>
+  </button>
+  <div class="rail-caption">PHIÊN TRONG CỬA SỔ <span id="sessionCount">01</span></div><nav id="sessions" aria-label="Danh sách phiên"></nav>
+  <div class="rail-bottom"><div class="rail-meta"><span class="dot"></span> STUDIO CỤC BỘ</div><button id="theme"><svg aria-hidden="true"><use href="#i-sun"/></svg>Đổi giao diện</button><button id="settings"><svg aria-hidden="true"><use href="#i-settings"/></svg>Cấu hình kết nối</button><div class="build"><span class="keycap">&gt;_</span> Goon Studio <span id="version"></span><button id="exit" title="Thoát Studio" aria-label="Thoát Studio"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div></div>
+ </aside>
+ <main>
+  <header class="bar">
+    <div class="breadcrumbs">
+      <button id="menu" class="icon-btn mobile" type="button" aria-label="Mở thanh bên" aria-expanded="false" aria-controls="rail"><svg aria-hidden="true"><use href="#i-menu"/></svg></button>
+      <span class="crumb-root">Studio</span><b class="crumb-root" aria-hidden="true">/</b>
+      <strong>Bàn làm việc</strong>
+    </div>
+    <div class="bar-controls">
+      <button class="command-pill" type="button" data-action="open-palette" aria-label="Bảng lệnh" aria-haspopup="dialog" aria-controls="command-palette" aria-keyshortcuts="Control+k Meta+k">
+        <svg aria-hidden="true"><use href="#i-search"/></svg>
+        <span>Bảng lệnh</span><kbd class="shortcut" aria-hidden="true">Ctrl K</kbd>
+      </button>
+      <button class="folder-pill" id="workspace" type="button" aria-haspopup="dialog">
+        <svg aria-hidden="true"><use href="#i-folder"/></svg><span id="folderName">Chọn thư mục</span><svg class="tiny" aria-hidden="true"><use href="#i-chevron"/></svg>
+      </button>
+    </div>
+  </header>
+  <section class="scroll" id="scroller" aria-label="Cuộc hội thoại"><div class="content">
+   <div id="welcome" class="welcome">
+    <div class="hero">
+      <div class="hero-copy">
+        <div class="eyebrow"><i aria-hidden="true"></i> GOON STUDIO</div>
+        <h1>Bàn làm việc<span>.</span></h1>
+        <p>Khám phá dự án ngay trên máy. Khi cần trợ giúp từ AI, chọn kết nối và hỏi về mã nguồn ở chế độ chỉ đọc.</p>
+      </div>
+      <svg class="hero-art" viewBox="0 0 264 152" aria-hidden="true">
+        <defs>
+          <pattern id="matrix" width="12" height="12" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="currentColor" opacity=".24" stroke="none"/></pattern>
+        </defs>
+        <rect x="0" y="0" width="264" height="152" fill="url(#matrix)" stroke="none"/>
+        <path d="M45 40h188v96H45z" class="art-back"/>
+        <path d="M25 21h188v96H25z" class="art-front"/>
+        <path d="M25 44h188" class="art-line"/>
+        <circle cx="39" cy="33" r="2.1" class="art-dot"/><circle cx="48" cy="33" r="2.1" class="art-dot"/><circle cx="57" cy="33" r="2.1" class="art-dot"/>
+        <path d="m43 65 8 7-8 7m13 0h11m12-5h78M43 92h114" class="art-prompt"/>
+        <path d="M169 97h70v37h-70z" class="art-tile"/><path d="m195 106 9-4 9 4v10c0 6-9 11-9 11s-9-5-9-11z" class="art-shield"/><path d="m200 115 3 3 5-6" class="art-shield"/>
+      </svg>
+    </div>
+    <div class="section-title">
+      <h2>Lối tắt cục bộ</h2><span class="section-tag"><span class="dot" aria-hidden="true"></span> Không gọi API</span>
+    </div>
+    <div class="cards">
+     <button data-action="overview" class="card"><span class="card-icon c1"><svg aria-hidden="true"><use href="#i-grid"/></svg></span><span class="card-text"><strong>Tổng quan dự án</strong><span>Thư mục, tệp và ngôn ngữ</span></span><svg class="go" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+     <button data-action="entry" class="card"><span class="card-icon c2"><svg aria-hidden="true"><use href="#i-route"/></svg></span><span class="card-text"><strong>Tìm điểm bắt đầu</strong><span>README và tệp đầu vào</span></span><svg class="go" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+     <button data-action="tests" class="card"><span class="card-icon c3"><svg aria-hidden="true"><use href="#i-check"/></svg></span><span class="card-text"><strong>Tìm kiểm thử</strong><span>Vị trí test, không chạy mã</span></span><svg class="go" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+    </div>
+   </div>
+   <div id="thread" class="thread" role="log" aria-label="Nội dung phiên" aria-live="off"></div>
+  </div></section>
+  <footer class="foot"><div class="compose-wrap"><div class="session-tools" id="sessionTools" hidden><button id="export"><svg aria-hidden="true"><use href="#i-download"/></svg>Lưu bản chép .txt</button><button id="toBottom">Đến tin mới ↓</button></div>
+   <form class="composer" id="composer"><label class="sr" for="prompt">Nội dung tin nhắn</label><textarea id="prompt" rows="2" aria-keyshortcuts="Enter Shift+Enter" maxlength="12000" placeholder="Chọn lối tắt, hoặc nhập / để xem lệnh…" spellcheck="false"></textarea><div class="compose-bar"><button id="mode" type="button" class="mode-pill"><span class="dot"></span><span id="modeName">Ngoại tuyến</span><svg class="tiny" aria-hidden="true"><use href="#i-chevron"/></svg></button><span class="guard"><svg aria-hidden="true"><use href="#i-shield"/></svg>Chỉ đọc</span><span class="spacer"></span><span class="hint"><kbd>Enter</kbd> gửi <span class="line-break-hint">· <kbd>Shift Enter</kbd> xuống dòng</span></span><button class="submit" id="send" type="submit" aria-label="Gửi tin nhắn"><svg aria-hidden="true"><use id="sendIcon" href="#i-up"/></svg></button></div></form>
+   <div class="status-line"><span id="status" role="status">Đang kết nối tới Studio…</span><span class="footer-mark">GOON / STUDIO</span></div></div></footer>
+ </main>
+</div>
+<dialog id="dialog" aria-label="Thiết lập Studio"><div class="dialog-shell"><button class="icon-btn close" id="dialogClose" aria-label="Đóng"><svg aria-hidden="true"><use href="#i-close"/></svg></button><div class="eyebrow"><i></i> STUDIO / SETTINGS</div><div id="dialogBody"></div></div></dialog>
+<dialog id="command-palette" aria-labelledby="palette-title">
+  <div class="palette-top">
+    <div class="eyebrow"><i aria-hidden="true"></i> GOON STUDIO</div>
+    <h2 id="palette-title">Bảng lệnh</h2>
+    <button type="button" class="icon-btn close" data-action="close-palette" aria-label="Đóng bảng lệnh"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+  </div>
+  <div class="palette-search">
+    <svg aria-hidden="true"><use href="#i-search"/></svg>
+    <input id="palette-query" type="search" placeholder="Tìm lệnh hoặc phiên…" aria-label="Lọc lệnh và phiên" autocomplete="off">
+  </div>
+  <ul id="palette-results" role="listbox" aria-label="Lệnh và phiên hiện có"></ul>
+  <p id="palette-empty" hidden>Không có mục phù hợp.</p>
+  <div class="palette-hints" aria-hidden="true"><span><kbd>↑</kbd> <kbd>↓</kbd> Chọn</span><span><kbd>Enter</kbd> Mở</span><span><kbd>Esc</kbd> Đóng</span></div>
+</dialog>
+</body></html>

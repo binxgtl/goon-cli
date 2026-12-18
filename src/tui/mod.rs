@@ -14,6 +14,7 @@ mod pointer;
 mod questions;
 mod render;
 mod selection;
+mod shortcuts;
 mod table_copy;
 mod table_layout;
 mod table_view;
@@ -287,8 +288,68 @@ struct PickerState {
     tab: usize,
     index: usize,
     filter: String,
+    matches: PickerMatches,
     action: String,
     tx: Option<oneshot::Sender<Option<(usize, PickerItem)>>>,
+}
+
+/// A picker's tabs are immutable while it is open. Cache only row indices for a
+/// nonempty filter; an empty query indexes the original rows directly.
+#[derive(Default)]
+struct PickerMatches {
+    query: String,
+    indices: Option<Vec<Vec<usize>>>,
+}
+
+impl PickerState {
+    fn refresh_matches(&mut self) {
+        if self.filter == self.matches.query {
+            return;
+        }
+        self.matches.query.clone_from(&self.filter);
+        let lowercase = self.filter.to_lowercase();
+        let words: Vec<_> = lowercase.split_whitespace().collect();
+        self.matches.indices = (!words.is_empty()).then(|| {
+            self.tabs
+                .iter()
+                .map(|tab| {
+                    tab.items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, item)| {
+                            let hay = format!(
+                                "{} {} {} {} {}",
+                                item.label,
+                                item.meta.as_deref().unwrap_or_default(),
+                                item.detail.as_deref().unwrap_or_default(),
+                                item.search.as_deref().unwrap_or_default(),
+                                item.id
+                            )
+                            .to_lowercase();
+                            words.iter().all(|word| hay.contains(word)).then_some(index)
+                        })
+                        .collect()
+                })
+                .collect()
+        });
+    }
+
+    fn match_count(&self, tab: usize) -> usize {
+        debug_assert_eq!(self.matches.query, self.filter);
+        match &self.matches.indices {
+            Some(tabs) => tabs.get(tab).map_or(0, Vec::len),
+            None => self.tabs.get(tab).map_or(0, |t| t.items.len()),
+        }
+    }
+
+    fn match_at(&self, index: usize) -> Option<&PickerItem> {
+        debug_assert_eq!(self.matches.query, self.filter);
+        let raw_index = match &self.matches.indices {
+            Some(tabs) => *tabs.get(self.tab)?.get(index)?,
+            None => index,
+        };
+        self.tabs.get(self.tab)?.items.get(raw_index)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -513,6 +574,7 @@ pub(crate) struct State {
     esc_gen: u64,
     quit_armed: Option<(String, std::time::Instant)>,
     shortcuts_open: bool,
+    shortcuts_offset: usize,
     paste_gen: u64,
     paste_burst: paste_burst::PasteBurst,
     paste_tick_running: bool,
@@ -737,6 +799,7 @@ impl Tui {
             esc_gen: 0,
             quit_armed: None,
             shortcuts_open: false,
+            shortcuts_offset: 0,
             paste_gen: 0,
             paste_burst: paste_burst::PasteBurst::default(),
             paste_tick_running: false,
@@ -1956,19 +2019,21 @@ impl Tui {
             }
             let (tx, rx) = oneshot::channel();
             let count = tabs.len();
+            st.shortcuts_open = false;
             st.picker = Some(PickerState {
-                title: terminal_text(title),
+                title: text::sanitize_single_line(title),
                 tabs: tabs
                     .into_iter()
                     .map(|mut t| {
-                        t.label = terminal_text(&t.label);
+                        t.label = text::sanitize_single_line(&t.label);
                         t
                     })
                     .collect(),
                 tab: initial_tab.min(count.saturating_sub(1)),
                 index: 0,
                 filter: String::new(),
-                action: action.to_string(),
+                matches: PickerMatches::default(),
+                action: text::sanitize_single_line(action),
                 tx: Some(tx),
             });
             st.scroll = 0;
@@ -1988,33 +2053,17 @@ impl Tui {
         self.schedule(st, 0);
     }
 
-    fn picker_matches(state: &PickerState, tab: usize) -> Vec<PickerItem> {
-        let items = state.tabs.get(tab).map(|t| t.items.clone()).unwrap_or_default();
-        let words: Vec<String> = state.filter.trim().to_lowercase().split_whitespace().map(str::to_string).collect();
-        if words.is_empty() {
-            return items;
-        }
-        items
-            .into_iter()
-            .filter(|item| {
-                let hay = format!("{} {} {} {} {}", item.label, item.meta.clone().unwrap_or_default(), item.detail.clone().unwrap_or_default(), item.search.clone().unwrap_or_default(), item.id)
-                    .to_lowercase();
-                words.iter().all(|w| hay.contains(w))
-            })
-            .collect()
-    }
-
     fn picker_key(&self, st: &mut State, text: Option<&str>, key: &Key) {
         let (_, rows) = self.size();
         let page = rows.saturating_sub(12).max(3);
         let state = st.picker.as_mut().unwrap();
-        let matches = Self::picker_matches(state, state.tab);
         let tabs = state.tabs.len().max(1);
         let mut resolve: Option<Option<(usize, PickerItem)>> = None;
         if key.is("escape") || (key.ctrl && key.is("c")) {
             resolve = Some(None);
         } else if key.is("return") || key.is("enter") {
-            if let Some(item) = matches.get(state.index) {
+            state.refresh_matches();
+            if let Some(item) = state.match_at(state.index) {
                 resolve = Some(Some((state.tab, item.clone())));
             }
         } else if key.is("right") || (key.is("tab") && !key.shift) {
@@ -2026,15 +2075,18 @@ impl Tui {
         } else if key.is("up") || (key.ctrl && key.is("p")) {
             state.index = state.index.saturating_sub(1);
         } else if key.is("down") || (key.ctrl && key.is("n")) {
-            state.index = (state.index + 1).min(matches.len().saturating_sub(1));
+            state.refresh_matches();
+            state.index = (state.index + 1).min(state.match_count(state.tab).saturating_sub(1));
         } else if key.is("pageup") {
             state.index = state.index.saturating_sub(page);
         } else if key.is("pagedown") {
-            state.index = (state.index + page).min(matches.len().saturating_sub(1));
+            state.refresh_matches();
+            state.index = (state.index + page).min(state.match_count(state.tab).saturating_sub(1));
         } else if key.is("home") {
             state.index = 0;
         } else if key.is("end") {
-            state.index = matches.len().saturating_sub(1);
+            state.refresh_matches();
+            state.index = state.match_count(state.tab).saturating_sub(1);
         } else if key.is("backspace") {
             state.filter.pop();
             state.index = 0;
@@ -2151,6 +2203,7 @@ impl Tui {
         if st.editor_active || st.editor_requested || st.input_yielded || st.suspend_requested {
             return;
         }
+        st.shortcuts_open = false;
         // Pasting text must never approve a tool or leak into the restored composer.
         if st.pending.as_ref().map(|p| !p.choices.is_empty() && !p.custom).unwrap_or(false) {
             return;
@@ -2453,8 +2506,9 @@ impl Tui {
             st.dismissed_slash = None;
         }
         if st.label != "goon> " || st.history_search.is_some() || st.dismissed_slash.as_ref() == Some(&typed) || !typed.starts_with('/') || typed.chars().any(char::is_whitespace) {
+            // File/skill completion shares the selected index. Rendering a non-slash draft
+            // must not reset its selection between pressing Down and accepting with Tab.
             st.popup_for.clear();
-            st.popup_index = 0;
             return (vec![], 0);
         }
         let mut matches: Vec<&'static str> = SLASH_COMMANDS.iter().copied().filter(|c| c.starts_with(&typed)).collect();
@@ -2489,10 +2543,19 @@ impl Tui {
             || st.editor_requested
             || st.input_yielded
             || st.suspend_requested
-            || (st.native.is_some() && !st.in_transcript_overlay)
+            || (st.native.is_some() && !st.in_transcript_overlay && !st.shortcuts_open)
             || st.picker.is_some()
             || (st.pending.is_some() && !st.remember)
         {
+            return;
+        }
+        if st.shortcuts_open {
+            match event.kind {
+                MouseEventKind::ScrollUp => st.shortcuts_offset = st.shortcuts_offset.saturating_sub(3),
+                MouseEventKind::ScrollDown => st.shortcuts_offset = st.shortcuts_offset.saturating_add(3),
+                _ => return,
+            }
+            self.render(&mut st);
             return;
         }
         // Scroll, streaming output and popup layout may have changed since the
@@ -2582,7 +2645,7 @@ impl Tui {
     }
 
     fn sync_mouse_mode(&self, st: &mut State) {
-        let capture = (st.in_transcript_overlay || st.native.is_none()) && st.picker.is_none() && !(st.pending.is_some() && !st.remember);
+        let capture = (st.in_transcript_overlay || st.shortcuts_open || st.native.is_none()) && st.picker.is_none() && !(st.pending.is_some() && !st.remember);
         if capture == st.mouse_capture {
             return;
         }
@@ -2741,6 +2804,29 @@ impl Tui {
         st.selection_clicks = pointer::Clicks::default();
         if st.closed || st.editor_active || st.editor_requested || st.input_yielded || st.suspend_requested {
             return;
+        }
+        if st.shortcuts_open {
+            let page = shortcuts::page_size(self.size().1);
+            let navigation = match key.name.as_str() {
+                "up" => Some(st.shortcuts_offset.saturating_sub(1)),
+                "down" => Some(st.shortcuts_offset.saturating_add(1)),
+                "pageup" => Some(st.shortcuts_offset.saturating_sub(page)),
+                "pagedown" => Some(st.shortcuts_offset.saturating_add(page)),
+                "home" => Some(0),
+                "end" => Some(usize::MAX),
+                _ => None,
+            };
+            if let Some(offset) = navigation {
+                st.shortcuts_offset = offset;
+                self.render(st); // Clamp immediately, including repeated End then Up events.
+                return;
+            }
+            st.shortcuts_open = false;
+            self.schedule(st, 0);
+            if key.is("escape") || (!key.ctrl && !key.meta && text == Some("?")) {
+                return;
+            }
+            // Preserve normal typing and shortcut behavior after dismissing the guide.
         }
         if key.ctrl
             && !key.meta
@@ -2932,14 +3018,10 @@ impl Tui {
             return;
         }
         let plain = !key.ctrl && !key.meta;
-        if st.shortcuts_open {
-            st.shortcuts_open = false;
-            self.schedule(st, 0);
-            if key.is("escape") || (plain && text == Some("?")) {
-                return;
-            }
-        } else if plain && text == Some("?") && st.input.is_empty() && (st.pending.is_none() || st.remember) {
+        if plain && text == Some("?") && st.input.is_empty() && (st.pending.is_none() || st.remember) {
             st.shortcuts_open = true;
+            st.shortcuts_offset = 0;
+            st.selection_dragging = false;
             self.schedule(st, 0);
             return;
         }

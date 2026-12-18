@@ -665,7 +665,16 @@ impl App {
     pub async fn build_harness(&self, current_mode: &str, reconnect_mcp: bool) -> Result<(Arc<ToolRegistry>, Arc<Harness>)> {
         let runtime = self.runtime();
         let slot: Arc<OnceLock<Weak<ToolRegistry>>> = Arc::new(OnceLock::new());
-        let reg = ToolRegistry::new(&runtime.cwd, self.approve_fn(slot.clone()), current_mode == "readonly", None);
+        let approve = self.approve_fn(slot.clone());
+        let reg = if runtime.studio_scoped_context {
+            let scoped_tools = ["read_file", "list_files", "search"].into_iter().map(str::to_owned).collect();
+            let files = Arc::new(crate::files::WorkspaceFiles::scoped_read_root(&runtime.cwd));
+            let reg = ToolRegistry::with_files(&runtime.cwd, files, approve, true, Some(scoped_tools));
+            reg.update_flags(|f| f.portable_search_only = true);
+            reg
+        } else {
+            ToolRegistry::new(&runtime.cwd, approve, current_mode == "readonly", None)
+        };
         let _ = slot.set(Arc::downgrade(&reg));
         reg.set_plan_mode(current_mode == "plan");
         *reg.rejection_guard.lock().unwrap() = Some(Arc::new(SessionRejectionGuard { app: self.me.clone() }));
@@ -676,7 +685,7 @@ impl App {
         }
         // Running MCP servers are reused across rebuilds; they restart only on /mcp reload or a
         // workspace change.
-        let no_mcp = self.values.flag("no-mcp");
+        let no_mcp = runtime.studio_scoped_context || self.values.flag("no-mcp");
         let existing = self.manager();
         let reuse = !no_mcp && existing.as_ref().map(|m| m.connected() && !reconnect_mcp && m.cwd == runtime.cwd).unwrap_or(false);
         if reuse {
@@ -719,7 +728,7 @@ impl App {
             old.close_all().await;
         }
         let store = self.store();
-        if !self.values.flag("no-subagents") {
+        if !runtime.studio_scoped_context && !self.values.flag("no-subagents") {
             let subagents = Subagents::new(runtime.clone(), store.clone(), reg.clone(), self.emit_fn());
             subagents.register()?;
             *self.subagents.lock().unwrap() = Some(subagents);
@@ -1272,6 +1281,9 @@ pub async fn run_session(values: Parsed, mut config: Config, policy: ExecutionPo
         }
     }
     let stdin_tty = crate::term::stdin_is_tty();
+    if config.studio_scoped_context && stdin_tty && prompt.is_none() {
+        bail!("--studio requires prompt text via stdin or --prompt.");
+    }
     let mut piped_only_prompt = false;
     if prompt.is_none() && !stdin_tty && initial_command.is_none() {
         let text = read_stdin_limited(1024 * 1024, "Piped prompt exceeds 1 MiB.").await?.trim().to_string();
@@ -1295,6 +1307,18 @@ pub async fn run_session(values: Parsed, mut config: Config, policy: ExecutionPo
     }
     let cwd = values.str("cwd").map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let mut runtime = config::resolve_runtime(&config, &cwd)?;
+    // The Studio UI owns its history. Do not read or write other goon sessions.
+    let studio_data = if config.studio_scoped_context {
+        if !runtime.cwd.is_dir() {
+            bail!("Studio requires a workspace directory.");
+        }
+        Some(tempfile::Builder::new().prefix("goon-studio-").tempdir()?)
+    } else {
+        None
+    };
+    if let Some(dir) = &studio_data {
+        runtime.data_dir = dir.path().to_path_buf();
+    }
     *ctx().api_key.lock().unwrap() = Some(runtime.api_key.clone()).filter(|k| !k.is_empty());
     if let Some(w) = super::insecure_base_url_warning(Some(&runtime.base_url)).filter(|_| !json_out) {
         stderr_write(&format!("goon: {w}\n"));
@@ -1315,21 +1339,14 @@ pub async fn run_session(values: Parsed, mut config: Config, policy: ExecutionPo
     if let Some(target) = resume_target.clone().filter(|t| t != "latest" && values.str("cwd").is_none()) {
         // Resuming by ID from another folder switches to that session's workspace.
         let all = SessionStore::list(&sessions_root)?;
-        let wanted = target.to_lowercase();
-        let is_index = regex::Regex::new(r"^\d{1,3}$").unwrap().is_match(&wanted);
         let cwd_text = runtime.cwd.to_string_lossy().to_string();
-        let found = all.iter().find(|s| s.id.to_lowercase() == wanted).or_else(|| {
-            if !is_index && wanted.chars().count() >= 4 {
-                all.iter().find(|s| same_workspace(&s.cwd, &cwd_text) && s.id.to_lowercase().starts_with(&wanted)).or_else(|| all.iter().find(|s| s.id.to_lowercase().starts_with(&wanted)))
-            } else {
-                None
+        if let Some(m) = crate::session::match_resume_id(&all, &cwd_text, &target)? {
+            if !same_workspace(&m.cwd, &cwd_text) {
+                let Ok(folder) = std::fs::canonicalize(&m.cwd) else {
+                    bail!("Cannot resume: the session's folder no longer exists ({}).", m.cwd);
+                };
+                runtime = config::resolve_runtime(&config, &config::strip_verbatim(folder))?;
             }
-        });
-        if let Some(m) = found.filter(|m| !same_workspace(&m.cwd, &cwd_text)) {
-            let Ok(folder) = std::fs::canonicalize(&m.cwd) else {
-                bail!("Cannot resume: the session's folder no longer exists ({}).", m.cwd);
-            };
-            runtime = config::resolve_runtime(&config, &config::strip_verbatim(folder))?;
             resume_target = Some(m.id.clone());
         }
     }
@@ -1351,7 +1368,7 @@ pub async fn run_session(values: Parsed, mut config: Config, policy: ExecutionPo
             Box::new(|m| stderr_write(&format!("goon: event log: {m}\n"))),
         )
     });
-    let memory_store = if runtime.memory_enabled { open_memory_store(&runtime).await } else { None };
+    let memory_store = if runtime.memory_enabled && !runtime.studio_scoped_context { open_memory_store(&runtime).await } else { None };
     let yolo_flag = values.flag("yolo");
     let yes_flag = values.flag("yes");
     let mode = if values.flag("read-only") {
@@ -1406,7 +1423,7 @@ pub async fn run_session(values: Parsed, mut config: Config, policy: ExecutionPo
         tui.set_tokens(tokens);
         tui.set_cost_usd(cost);
         Ui::Tui(tui)
-    } else if stdin_tty {
+    } else if stdin_tty && !runtime.studio_scoped_context {
         Ui::Plain
     } else {
         Ui::None
@@ -1460,7 +1477,7 @@ pub async fn run_session(values: Parsed, mut config: Config, policy: ExecutionPo
         }
     });
     let _signals = super::on_signals(handler.clone());
-    let _control = super::on_control_channel(handler);
+    let _control = if app.runtime().studio_scoped_context { None } else { super::on_control_channel(handler) };
     let outcome = app.clone().session_body(prompt, initial_command, launch_resume_picker, launch_pair).await;
     let unsent = if outcome.is_err() && !app.exiting() { app.tui().and_then(|t| t.unsent_draft_for_recovery()) } else { None };
     app.shutdown().await;

@@ -30,6 +30,7 @@ mod scheduler;
 mod scope_loop;
 mod session;
 mod stub_provider;
+mod studio;
 mod subagents;
 mod syntax;
 mod verify;

@@ -51,6 +51,8 @@ fn table_separator(trimmed: &str) -> bool {
 
 /// Narrower terminals keep the unframed banner (a card would wrap every line).
 const CARD_MIN_COLS: usize = 32;
+const CARD_MAX_COLS: usize = 72;
+const WELCOME_TIPS: &[&str] = &["/help commands", "/resume sessions", "? shortcuts"];
 
 fn is_banner_title(line: &str) -> bool {
     re!(r"^◆ goon v\S+\s*$").is_match(line)
@@ -59,6 +61,50 @@ fn is_banner_title(line: &str) -> bool {
 /// `model      x · effort y` → `model x · effort y` for the unframed, narrow banner.
 fn compact_banner_detail(detail: &str) -> String {
     re!(r"^(\S+)\s{2,}").replace(detail, "$1 ").into_owned()
+}
+
+fn ellipsize(text: &str, cols: usize) -> String {
+    if visible_length(text) <= cols {
+        text.to_string()
+    } else if cols == 0 {
+        String::new()
+    } else {
+        format!("{}…", slice_visible(text, cols - 1).trim_end())
+    }
+}
+
+/// Keep a workspace path's identifying end and the session id, rather than wrapping
+/// long names into most of the initial viewport. The original transcript is unchanged.
+fn fit_banner_detail(detail: &str, cols: usize) -> String {
+    let clean = super::text::display_field(detail);
+    if visible_length(&clean) <= cols {
+        return clean;
+    }
+    if let Some((label, value)) = clean.split_once(' ').filter(|(label, _)| *label == "workspace") {
+        let (path, id) = value.trim_start().rsplit_once(" · session ").unwrap_or((value.trim_start(), ""));
+        let prefix = &clean[..clean.len() - value.trim_start().len()];
+        let room = cols.saturating_sub(visible_length(prefix));
+        if room < 6 {
+            return ellipsize(&format!("{label} {path}"), cols);
+        }
+        let session = format!(" · session {id}");
+        let session = if !id.is_empty() && room >= visible_length(&session) + 10 { session.as_str() } else { "" };
+        let path = super::text::visible_suffix(path, room - visible_length(session));
+        return format!("{prefix}{path}{session}");
+    }
+    let complete_fact = if clean.starts_with("model ") {
+        let model = clean.rsplit_once(" · mode ").map_or(clean.as_str(), |(model, _)| model);
+        if visible_length(model) > cols {
+            model.rsplit_once(" · effort ").map_or(model, |(name, _)| name)
+        } else {
+            model
+        }
+    } else if clean.starts_with("gateway ") {
+        clean.rsplit_once(" · ").map_or(clean.as_str(), |(address, _)| address)
+    } else {
+        &clean
+    };
+    ellipsize(complete_fact, cols)
 }
 
 fn frame_row(text: String, level: usize) -> Row {
@@ -70,20 +116,14 @@ fn frame_row(text: String, level: usize) -> Row {
 fn welcome_card(title: &str, details: &[&str], cols: usize) -> Vec<Row> {
     let infos: Vec<&str> = details.iter().copied().filter(|d| !d.starts_with("/help")).collect();
     let natural = infos.iter().map(|d| visible_length(d)).chain([visible_length(title)]).max().unwrap_or(0) + 4;
-    let width = natural.max(48).min(cols).max(8);
+    let width = natural.clamp(48, CARD_MAX_COLS).min(cols);
     let inner = width - 4;
     let pad = |text: &str| format!("│ {text}{} │", " ".repeat(inner.saturating_sub(visible_length(text))));
-    let mut rows = vec![frame_row(format!("╭{}╮", "─".repeat(width - 2)), 0), frame_row(pad(&slice_visible(title, inner)), 1)];
-    if !infos.is_empty() {
+    let mut rows = vec![frame_row(format!("╭{}╮", "─".repeat(width - 2)), 0), frame_row(pad(&ellipsize(title, inner)), 1)];
+    if cols >= 48 && !infos.is_empty() {
         rows.push(frame_row(pad(""), 3));
     }
-    for info in infos {
-        let label = re!(r"^\S+\s{2,}").find(info).map(|m| visible_length(m.as_str())).filter(|w| *w <= inner / 2).unwrap_or(0);
-        for (i, range) in super::text::wrap_ranges(info, inner, inner.saturating_sub(label).max(1), true).into_iter().enumerate() {
-            let piece = if i == 0 { info[range].to_string() } else { format!("{}{}", " ".repeat(label), info[range].trim_start()) };
-            rows.push(frame_row(pad(&slice_visible(&piece, inner)), 2));
-        }
-    }
+    rows.extend(infos.into_iter().map(|info| frame_row(pad(&fit_banner_detail(info, inner)), 2)));
     rows.push(frame_row(format!("╰{}╯", "─".repeat(width - 2)), 0));
     rows
 }
@@ -95,6 +135,9 @@ fn paint_facts(text: &str, p: &Palette) -> String {
 }
 
 fn style_frame(row: &Row, p: &Palette) -> String {
+    if row.level == 4 {
+        return style_tips(&row.text, p);
+    }
     let (Some(inner), true) = (row.text.strip_prefix("│ ").and_then(|t| t.strip_suffix(" │")), row.level > 0) else {
         return format!("{}{}{}", p.dim, row.text, p.reset);
     };
@@ -504,11 +547,22 @@ impl Tui {
                 } else {
                     rows.push(Row { kind: RowKind::BannerTitle, pre: String::new(), text: trimmed.to_string(), glyph: None, sign: None, level: 0, origin: None });
                     for detail in details.iter().filter(|d| !d.starts_with("/help")) {
-                        wrap_into(&mut rows, RowKind::Banner, &compact_banner_detail(detail), "  ", "    ", None, None, 0, true);
+                        let text = fit_banner_detail(&compact_banner_detail(detail), cols);
+                        rows.push(Row { kind: RowKind::Banner, pre: String::new(), text, glyph: None, sign: None, level: 0, origin: None });
                     }
                 }
-                if let Some(tips) = details.iter().find(|d| d.starts_with("/help")) {
-                    wrap_into(&mut rows, RowKind::Banner, tips, "  ", "  ", None, None, 0, true);
+                if details.iter().any(|d| d.starts_with("/help")) {
+                    let mut tips = String::new();
+                    for item in WELCOME_TIPS {
+                        let separator = if tips.is_empty() { "" } else { " · " };
+                        if visible_length(&tips) + visible_length(separator) + visible_length(item) <= cols {
+                            tips.push_str(separator);
+                            tips.push_str(item);
+                        }
+                    }
+                    if !tips.is_empty() {
+                        rows.push(frame_row(tips, 4));
+                    }
                 }
                 state.in_banner = true;
                 continue;
@@ -791,7 +845,7 @@ impl Tui {
             if st.last_cols > 0 && (columns != st.last_cols || rows != st.last_rows) {
                 native.resize(st.last_cols, columns, rows, cursor_y);
             }
-            let modal = st.in_transcript_overlay || st.picker.is_some() || (st.pending.is_some() && !st.remember);
+            let modal = st.in_transcript_overlay || st.shortcuts_open || st.picker.is_some() || (st.pending.is_some() && !st.remember);
             let mut lines = lines;
             let cursor = if modal {
                 // Short questions also own a full-height frame; adjust the local caret.
@@ -851,6 +905,10 @@ impl Tui {
 
     /// One full-width line: left segments clip last; right groups drop (front first) when narrow.
     fn band(left: &[Seg], right: Vec<Vec<Seg>>, cols: usize, p: &Palette) -> String {
+        Self::band_with_priority(left, right, cols, p, false)
+    }
+
+    fn band_with_priority(left: &[Seg], right: Vec<Vec<Seg>>, cols: usize, p: &Palette, protect_left: bool) -> String {
         let sep: Seg = seg("   ", "");
         let flatten = |groups: &[Vec<Seg>]| -> Vec<Seg> {
             let mut out = vec![];
@@ -863,7 +921,7 @@ impl Tui {
             out
         };
         let plain_width = |segs: &[Seg]| visible_length(&segs.iter().map(|s| s.0.as_str()).collect::<String>());
-        let left_min = plain_width(left).min((cols as f64 * 0.6).floor() as usize);
+        let left_min = plain_width(left).min(if protect_left { cols } else { cols * 3 / 5 });
         let mut groups: Vec<Vec<Seg>> = right.into_iter().filter(|g| !g.is_empty()).collect();
         while !groups.is_empty() && left_min + plain_width(&flatten(&groups)) + 2 > cols {
             groups.remove(0);
@@ -892,6 +950,53 @@ impl Tui {
         }
     }
 
+    /// Keep the primary keyboard action and access mode whole. Lower-priority
+    /// telemetry gives way to the local folder on small screens.
+    fn composer_footer(st: &State, cols: usize, p: &Palette, actions: &[&str], mut telemetry: Vec<Vec<Seg>>, awaiting: bool) -> String {
+        let workspace = super::text::display_field(&st.workspace_name);
+        let branch = super::text::display_field(&st.branch);
+        let has_workspace = cols >= 24 && !workspace.is_empty();
+        let workspace_room = if has_workspace { (cols / 3).clamp(8, 32) } else { 0 };
+        let left_room = cols.saturating_sub(workspace_room + if has_workspace { 2 } else { 0 });
+        let (mode, compact_mode, tone) = match st.mode_label.as_str() {
+            "ask" => ("Ask", "Ask", p.dim),
+            "auto" => ("» auto-approve on", "Auto", p.warn),
+            "yolo" => ("▲ yolo (unrestricted)", "YOLO", p.err),
+            "plan" => ("◇ plan mode", "Plan", p.brand),
+            "read-only" | "readonly" => ("◌ read-only", "read-only", p.info),
+            _ => ("", "", p.dim),
+        };
+        let mode = if awaiting { "" } else { mode };
+        let compact_mode = if awaiting { "" } else { compact_mode };
+        let mut left = vec![];
+        let space = if cols >= 47 { "  " } else { "" };
+        let work_room = left_room.saturating_sub(space.len());
+        let action = |room| actions.iter().copied().find(|text| visible_length(text) <= room);
+        if let Some((label, hint)) = actions
+            .iter()
+            .find_map(|&hint| [mode, compact_mode].into_iter().find(|label| !label.is_empty() && visible_length(label) + 3 + visible_length(hint) <= work_room).map(|label| (label, hint)))
+        {
+            left.push(seg(format!("{space}{label}"), tone));
+            left.push(seg(" · ", p.dim));
+            left.push(seg(hint, p.dim));
+        } else if let Some(hint) = action(work_room).filter(|_| awaiting || matches!(st.mode_label.as_str(), "ask" | "")) {
+            left.push(seg(format!("{space}{hint}"), p.dim));
+        } else if !compact_mode.is_empty() {
+            left.push(seg(format!("{space}{}", ellipsize(compact_mode, work_room)), tone));
+        } else if let Some(hint) = action(work_room) {
+            left.push(seg(format!("{space}{hint}"), p.dim));
+        }
+        if st.view_mode == "transcript" && visible_length(" · transcript view") + left.iter().map(|seg| visible_length(&seg.0)).sum::<usize>() <= left_room {
+            left.push(seg(" · transcript view", p.dim));
+        }
+        if has_workspace {
+            let full = format!("{workspace} ({branch})");
+            let place = if !branch.is_empty() && visible_length(&full) <= workspace_room { full } else { ellipsize(&workspace, workspace_room) };
+            telemetry.push(vec![seg(place, p.dim)]);
+        }
+        Self::band_with_priority(&left, telemetry, cols, p, true)
+    }
+
     fn context_group(st: &State, p: &Palette) -> Vec<Seg> {
         let (Some(used), true) = (st.context_used, st.context_window > 0) else { return vec![] };
         let pct = ((used as f64 / st.context_window as f64) * 100.0).round().clamp(0.0, 100.0) as u64;
@@ -906,40 +1011,61 @@ impl Tui {
     }
 
     fn picker_lines(state: &mut PickerState, cols: usize, max_rows: usize, p: &Palette) -> Vec<String> {
+        state.refresh_matches();
         let mut lines = vec![];
         let tabs_text = (0..state.tabs.len())
             .map(|i| {
-                let count = Tui::picker_matches(state, i).len();
-                let label = format!("{} {count}", state.tabs[i].label);
+                let count = state.match_count(i);
+                let label = format!("{} {count}", super::text::display_field(&state.tabs[i].label));
                 if i == state.tab {
-                    format!("{}{label}{}", p.brand_bold, p.reset)
+                    format!("{}[{}]{}", p.brand_bold, label, p.reset)
                 } else {
                     format!("{}{label}{}", p.dim, p.reset)
                 }
             })
             .collect::<Vec<_>>()
             .join("   ");
-        lines.push(clip_line(&format!("{}{}{}   {tabs_text}", p.bold, state.title, p.reset), cols, p.is_styled()));
-        let matches = Tui::picker_matches(state, state.tab);
-        let list_rows = max_rows.saturating_sub(3).max(1);
-        if matches.is_empty() {
+        let title = super::text::display_field(&state.title);
+        let expanded = format!("{}{title}{}   {tabs_text}", p.bold, p.reset);
+        let heading = if state.tabs.len() > 1 && visible_length(&expanded) > cols {
+            // Keep the active scope and tab affordance visible in a split, even without color.
+            let label = super::text::display_field(&state.tabs[state.tab].label);
+            let suffix = format!(" {}/{} ←→", state.tab + 1, state.tabs.len());
+            let suffix = if cols >= visible_length(&suffix) + 6 {
+                suffix.as_str()
+            } else if cols >= 8 {
+                " ←→"
+            } else {
+                ""
+            };
+            let label = ellipsize(&label, cols.saturating_sub(visible_length(suffix)));
+            format!("{}{label}{}{suffix}", p.brand_bold, p.reset)
+        } else {
+            expanded
+        };
+        lines.push(clip_line(&heading, cols, p.is_styled()));
+        let count = state.match_count(state.tab);
+        state.index = state.index.min(count.saturating_sub(1));
+        let detail = state.match_at(state.index).and_then(|item| item.detail.as_deref()).filter(|d| !d.is_empty() && max_rows >= 3);
+        let list_rows = max_rows.saturating_sub(1 + usize::from(detail.is_some())).max(1);
+        if count == 0 {
             let empty = if !state.filter.is_empty() {
                 format!("No match for \"{}\"", state.filter)
             } else {
                 state.tabs.get(state.tab).and_then(|t| t.empty.clone()).unwrap_or_else(|| "Nothing here yet".into())
             };
-            lines.push(format!("{}  {}{}", p.dim, slice_visible(&empty, cols.saturating_sub(2).max(1)), p.reset));
+            lines.push(format!("{}  {}{}", p.dim, slice_visible(&super::text::sanitize_single_line(&empty), cols.saturating_sub(2).max(1)), p.reset));
         } else {
-            state.index = state.index.min(matches.len() - 1);
-            let start = (state.index + 1).saturating_sub(list_rows).min(matches.len().saturating_sub(list_rows));
-            for (i, item) in matches.iter().enumerate().skip(start).take(list_rows) {
+            let start = (state.index + 1).saturating_sub(list_rows).min(count.saturating_sub(list_rows));
+            for i in start..(start + list_rows).min(count) {
+                let Some(item) = state.match_at(i) else { continue };
                 let selected = i == state.index;
-                let meta = item.meta.as_ref().map(|m| slice_visible(&crate::term::terminal_text(m), (cols as f64 * 0.45).floor() as usize)).unwrap_or_default();
+                let meta = item.meta.as_ref().filter(|_| cols >= 20).map(|m| ellipsize(&super::text::display_field(m), cols * 2 / 5)).unwrap_or_default();
                 let meta_cols = visible_length(&meta);
-                let label_room = cols.saturating_sub(2 + meta_cols + if meta_cols > 0 { 3 } else { 0 }).max(4);
+                let label_room = cols.saturating_sub(2 + meta_cols + if meta_cols > 0 { 3 } else { 0 }).max(1);
                 let mut label = crate::term::terminal_text(&item.label).split_whitespace().collect::<Vec<_>>().join(" ");
                 if visible_length(&label) > label_room {
-                    label = format!("{}…", slice_visible(&label, label_room - 1));
+                    label = ellipsize(&label, label_room);
                 }
                 let gap = " ".repeat((if meta_cols > 0 { 3 } else { 0 }).max(cols.saturating_sub(2 + visible_length(&label) + meta_cols)));
                 lines.push(if selected {
@@ -948,8 +1074,12 @@ impl Tui {
                     format!("  {label}{gap}{}{meta}{}", p.dim, p.reset)
                 });
             }
-            if let Some(detail) = matches.get(state.index).and_then(|m| m.detail.clone()) {
-                lines.push(format!("{}  {}{}", p.dim, slice_visible(&crate::term::terminal_text(&detail), cols.saturating_sub(2).max(1)), p.reset));
+            if let Some(detail) = detail {
+                let room = cols.saturating_sub(2);
+                let detail = super::text::display_field(detail);
+                let is_path = detail.starts_with(['/', '\\']) || detail.as_bytes().get(1) == Some(&b':');
+                let detail = if is_path { super::text::visible_suffix(&detail, room) } else { ellipsize(&detail, room) };
+                lines.push(format!("{}  {detail}{}", p.dim, p.reset));
             }
         }
         lines
@@ -1006,6 +1136,11 @@ impl Tui {
         let now_ms = crate::jsutil::now_millis();
         let elapsed = st.turn_started_at.map(|t| format_compact_duration(now_ms - t)).unwrap_or_default();
 
+        if st.shortcuts_open {
+            let lines = super::shortcuts::frame(safe_cols, rows, &mut st.shortcuts_offset, &p);
+            self.flush_screen_lines(st, lines, columns, rows, String::new());
+            return;
+        }
         let mut all = self.render_styled_body_lines(st, safe_cols, color_enabled);
         if let Some(native) = st.native.as_mut() {
             // Streaming Markdown and running tool cells can restyle previous lines. Only
@@ -1051,23 +1186,36 @@ impl Tui {
 
         // A picker (e.g. /resume) replaces the status/popup rows and turns the prompt into its filter.
         if st.picker.is_some() {
-            let max_picker_rows = rows.saturating_sub(6).clamp(4, 18);
+            let separator = rows >= 8;
+            let chrome = 2 + usize::from(separator); // filter and actions always survive
+            let max_picker_rows = rows.saturating_sub(chrome).clamp(2, 18);
             let picker_lines = Self::picker_lines(st.picker.as_mut().unwrap(), safe_cols, max_picker_rows, &p);
-            let height = rows.saturating_sub(picker_lines.len() + 3).max(1);
+            let height = rows.saturating_sub(picker_lines.len() + chrome);
             st.max_scroll = all.len().saturating_sub(height);
             st.scroll = 0;
             let mut body: Vec<String> = all[all.len().saturating_sub(height)..].to_vec();
-            while body.len() < height {
-                body.push(String::new());
-            }
+            body.resize(height, String::new());
             let picker = st.picker.as_ref().unwrap();
-            let filter = slice_visible(&picker.filter, safe_cols.saturating_sub(3).max(1));
-            let prompt_line = format!("{}› {}{}", p.brand_bold, p.reset, if filter.is_empty() { format!("{}type to filter{}", p.dim, p.reset) } else { filter.clone() });
-            let hints = format!("←→ tabs   ↑↓ select   enter {}   esc cancel", picker.action);
-            let footer = if color_enabled { format!("{}{}{}", p.dim, clip(&hints), p.reset) } else { clip(&hints) };
+            // Show the *end* of a long query, where Backspace and the caret act.
+            let filter_room = safe_cols.saturating_sub(3);
+            let filter = super::text::visible_suffix(&picker.filter, filter_room);
+            let filter_hint = slice_visible("type to filter", safe_cols.saturating_sub(2));
+            let prompt_line = format!("{}› {}{}", p.brand_bold, p.reset, if picker.filter.is_empty() { format!("{}{filter_hint}{}", p.dim, p.reset) } else { filter.clone() });
+            let tabs = if picker.tabs.len() > 1 { "←→ tabs   " } else { "" };
+            let hints = [
+                format!("{tabs}↑↓ select   Enter {}   Esc back", picker.action),
+                format!("{tabs}↑↓ · Enter {} · Esc", picker.action),
+                if tabs.is_empty() { "↑↓ · Enter · Esc".into() } else { "←→ · ↑↓ · Enter · Esc".into() },
+                if tabs.is_empty() { "↵ · Esc".into() } else { "←→ ↑↓ ↵ Esc".into() },
+                "↵".into(),
+            ];
+            let hint = hints.iter().find(|h| visible_length(h) <= safe_cols).map(String::as_str).unwrap_or("");
+            let footer = format!("{}{hint}{}", p.dim, p.reset);
             let mut lines = body;
             lines.extend(picker_lines);
-            lines.push(format!("{}{}{}", p.dim, "─".repeat(safe_cols), p.reset));
+            if separator {
+                lines.push(format!("{}{}{}", p.dim, "─".repeat(safe_cols), p.reset));
+            }
             lines.push(prompt_line);
             lines.push(footer);
             let cursor = format!("\x1b[{};{}H\x1b[?25h", lines.len() - 1, safe_cols.min(3 + visible_length(&filter)));
@@ -1356,15 +1504,9 @@ impl Tui {
             status_line = if color_enabled && !text.is_empty() { format!("{}{text}{}", p.dim, p.reset) } else { text };
         }
 
-        // Mode badge (Claude Code style): quiet in `ask`, loud when approvals are relaxed.
-        let (mode_badge, mode_tone): (String, &'static str) = match st.mode_label.as_str() {
-            "auto" => ("» auto-approve on".into(), p.warn),
-            "yolo" => ("▲ yolo (unrestricted)".into(), p.err),
-            "plan" => ("◇ plan mode".into(), p.brand),
-            "read-only" | "readonly" => ("◌ read-only".into(), p.info),
-            other => (other.to_string(), p.dim),
-        };
-        let quiet_mode = matches!(st.mode_label.as_str(), "ask" | "");
+        let awaiting = asking && st.pending.is_some();
+        let question_action = format!("enter submit · esc {}", st.esc_hint);
+        let question_action_short = format!("Enter · Esc {}", st.esc_hint);
         let model_group: Vec<Seg> = {
             let effort = st.effort_label.trim();
             let text = if effort.is_empty() || effort == "default" { model_name.clone() } else { format!("{model_name} · {effort}") };
@@ -1379,20 +1521,46 @@ impl Tui {
             // Compact layout for narrow/short (<48x12) mobile/split viewports: no frame, the
             // prompt sits on a tinted band so it still reads as the input area.
             let (slash_matches, slash_sel) = Self::slash_popup(st);
-            if status_line.is_empty() {
-                if let Some(cmd) = slash_matches.get(slash_sel) {
-                    let hint = clip(&format!("› {cmd}  {}", slash_description(cmd)));
-                    status_line = if color_enabled { format!("{}{hint}{}", p.brand_bold, p.reset) } else { hint };
-                } else if let Some(popup) = Self::mention_popup(st) {
-                    if let Some((name, desc)) = popup.items.get(popup.selected) {
-                        let hint = clip(&format!("› {}{name}  {desc}", popup.sigil));
-                        status_line = if color_enabled { format!("{}{hint}{}", p.brand_bold, p.reset) } else { hint };
-                    }
+            let completion = if let Some(cmd) = slash_matches.get(slash_sel) {
+                Some((format!("› {cmd}  {}", slash_description(cmd)), slash_sel, slash_matches.len(), false))
+            } else {
+                Self::mention_popup(st).and_then(|popup| popup.items.get(popup.selected).map(|(name, desc)| (format!("› {}{name}  {desc}", popup.sigil), popup.selected, popup.items.len(), true)))
+            };
+            let mut separate_completion = None;
+            let fill_with_index;
+            let completion_actions;
+            let actions: &[&str] = if let Some((label, selected, count, mention)) = completion {
+                let hint = ellipsize(&super::text::display_field(&label), safe_cols);
+                let hint = format!("{}{hint}{}", p.brand_bold, p.reset);
+                if status_line.is_empty() {
+                    status_line = hint;
+                } else if rows >= 5 {
+                    separate_completion = Some(hint);
                 }
-            }
-            let left_compact = vec![seg(mode_badge.clone(), mode_tone)];
-            let footer = Self::band(&left_compact, vec![token_group, model_group, Self::context_group(st, &p)], safe_cols, &p);
-            let height = rows.saturating_sub(3).max(1);
+                fill_with_index = format!("↑↓ {}/{} · Tab fill", selected + 1, count);
+                completion_actions = if mention {
+                    ["↑↓ · Tab/Enter fill · Esc close", fill_with_index.as_str(), "↑↓ Tab fill", "Tab fill", "Tab"]
+                } else {
+                    ["↑↓ · Tab fill · Esc close", fill_with_index.as_str(), "↑↓ Tab fill", "Tab fill", "Tab"]
+                };
+                if count > 1 {
+                    &completion_actions
+                } else if mention {
+                    &["Tab/Enter fill · Esc close", "Tab/Enter fill", "Tab fill", "Tab"]
+                } else {
+                    &["Tab fill · Esc close", "Tab fill", "Tab"]
+                }
+            } else if asking {
+                &[question_action.as_str(), question_action_short.as_str(), "↵ · Esc", "↵"]
+            } else if busy {
+                &["Enter steer · Tab queue · Esc stop", "Enter steer · Esc stop", "Esc stop", "Esc"]
+            } else if st.input.is_empty() {
+                &["/ commands · ? help", "? help", "?"]
+            } else {
+                &["Enter send · Shift+Enter newline", "Enter send", "Enter"]
+            };
+            let footer = Self::composer_footer(st, safe_cols, &p, actions, vec![token_group, model_group, Self::context_group(st, &p)], asking);
+            let height = rows.saturating_sub(3 + usize::from(separate_completion.is_some())).max(1);
             st.max_scroll = all.len().saturating_sub(height);
             st.scroll = st.scroll.min(st.max_scroll);
             let end = all.len() - st.scroll;
@@ -1417,11 +1585,13 @@ impl Tui {
                 label
             };
             let content = if st.input.is_empty() && !asking {
-                let hint = slice_visible(if busy { "steer or queue" } else { "Ask goon anything" }, safe_cols.saturating_sub(label_cols));
+                let room = safe_cols.saturating_sub(label_cols);
+                let options: &[&str] = if busy { &["Enter steer · Tab queue", "steer or queue", "steer"] } else { &["Ask goon anything · / commands", "Ask goon anything", "Ask goon", "Ask"] };
+                let hint = options.iter().copied().find(|h| visible_length(h) <= room).unwrap_or("");
                 if color_enabled {
                     format!("{}{hint}{}", p.dim, p.reset)
                 } else {
-                    String::new()
+                    hint.to_string()
                 }
             } else {
                 shown_fit
@@ -1436,6 +1606,7 @@ impl Tui {
             let cursor_col = columns.min(label_cols + visible_length(&before) + 1);
             let mut lines = body;
             lines.push(status_line);
+            lines.extend(separate_completion);
             lines.push(prompt);
             lines.push(footer);
             let cursor = if st.pending.is_some() || !st.input.is_empty() { format!("\x1b[{};{cursor_col}H\x1b[?25h", lines.len() - 1) } else { String::new() };
@@ -1456,37 +1627,10 @@ impl Tui {
         let fixed_rows = 1 + queue_lines.len() + 3 + editor_lines.len();
         let mut popup_lines: Vec<String> = vec![];
         let (matches, selected) = Self::slash_popup(st);
-        if st.shortcuts_open {
-            let pairs: [(&str, &str); 13] = [
-                ("enter", "send · steer while working"),
-                ("tab", "queue a message while working"),
-                ("shift+enter", "newline (also ctrl+j)"),
-                ("esc", "interrupt · esc esc rewinds the last prompt"),
-                ("shift+tab", "cycle ask → auto → plan → read-only"),
-                ("alt+. / alt+,", "raise / lower reasoning effort"),
-                ("ctrl+r / ctrl+s", "search prompt history · ↑↓ recall"),
-                ("ctrl+a / ctrl+e", "line start / end · alt+b/f by word"),
-                ("ctrl+u/k/w/y", "cut line / to end / word · paste cut"),
-                ("ctrl+g", "edit the draft in $EDITOR"),
-                ("ctrl+t", "full transcript · drag to select, ctrl+o copy"),
-                ("/ @ $ !", "commands · files · skills · shell"),
-                ("ctrl+c ×2", "quit"),
-            ];
-            let room = rows.saturating_sub(fixed_rows + 2);
-            if room > 0 {
-                popup_lines.push(format!("{}{}{}", p.bold, clip("  Shortcuts · ? or esc to close"), p.reset));
-            }
-            let key_cols = pairs.iter().map(|(k, _)| visible_length(k)).max().unwrap_or(0) + 2;
-            for (key, what) in pairs.into_iter().take(room.saturating_sub(1)) {
-                let plain = clip(&format!("  {key:<key_cols$}{what}"));
-                let split = (2 + key_cols).min(plain.len());
-                let split = (split..=plain.len()).find(|i| plain.is_char_boundary(*i)).unwrap_or(plain.len());
-                let (head, tail) = plain.split_at(split);
-                popup_lines.push(if color_enabled { format!("{}{head}{}{}{tail}{}", p.info, p.reset, p.dim, p.reset) } else { plain.clone() });
-            }
-        } else if !matches.is_empty() {
+        let mut mention_active = false;
+        if !matches.is_empty() {
             let room = rows.saturating_sub(fixed_rows + 3).min(8);
-            let shown_count = if matches.len() > room { room.saturating_sub(1) } else { matches.len() };
+            let shown_count = room.min(matches.len()).saturating_sub(usize::from(matches.len() > room && room > 1));
             let start = (selected + 1).saturating_sub(shown_count).min(matches.len().saturating_sub(shown_count));
             let windowed = &matches[start..(start + shown_count).min(matches.len())];
             let name_cols = windowed.iter().map(|c| c.len()).max().unwrap_or(0).max(8) + 2;
@@ -1498,12 +1642,13 @@ impl Tui {
                 let (head, tail) = plain.split_at(plain.char_indices().map(|(i, _)| i).chain(std::iter::once(plain.len())).find(|i| *i >= name_end).unwrap_or(plain.len()));
                 popup_lines.push(if is_sel { format!("{}{head}{}{}{tail}{}", p.brand_bold, p.reset, p.default_fg, p.reset) } else { format!("{}{head}{}{}{tail}{}", p.info, p.reset, p.dim, p.reset) });
             }
-            if matches.len() > shown_count && room > 0 {
-                popup_lines.push(format!("{}{}{}", p.dim, clip(&format!("  {} of {}   ↑↓ select   tab accept", selected + 1, matches.len())), p.reset));
+            if matches.len() > shown_count && room > 1 {
+                popup_lines.push(format!("{}{}{}", p.dim, clip(&format!("  {} of {} commands", selected + 1, matches.len())), p.reset));
             }
         } else if let Some(popup) = Self::mention_popup(st) {
+            mention_active = true;
             let room = rows.saturating_sub(fixed_rows + 3).min(8);
-            let count = popup.items.len().min(room.saturating_sub(1));
+            let count = room.min(popup.items.len()).saturating_sub(usize::from(popup.items.len() > room && room > 1));
             let start = (popup.selected + 1).saturating_sub(count);
             for (index, (name, description)) in popup.items.iter().enumerate().skip(start).take(count) {
                 let selected = index == popup.selected;
@@ -1511,8 +1656,8 @@ impl Tui {
                 let label = clip(&format!("{marker} {}{name}  {description}", popup.sigil));
                 popup_lines.push(format!("{}{label}{}", if selected { p.brand_bold } else { p.dim }, p.reset));
             }
-            if room > 0 {
-                popup_lines.push(format!("{}{}{}", p.dim, clip(&format!("  {} of {}   ↑↓ select   tab/enter accept   esc dismiss", popup.selected + 1, popup.items.len())), p.reset));
+            if popup.items.len() > count && room > 1 {
+                popup_lines.push(format!("{}{}{}", p.dim, clip(&format!("  {} of {} matches", popup.selected + 1, popup.items.len())), p.reset));
             }
         }
         let chrome = fixed_rows + popup_lines.len();
@@ -1529,7 +1674,6 @@ impl Tui {
         status_line = st.follow_control.render(safe_cols, body.len(), follow, &p).unwrap_or(status_line);
 
         // The frame is amber while goon waits for an answer and sky for a `!` shell command.
-        let awaiting = asking && st.pending.is_some();
         let shell = !asking && current_input.starts_with('!');
         let border = if awaiting {
             p.warn
@@ -1568,21 +1712,20 @@ impl Tui {
                 format!("{border}│{} {label}{content}{fill} {border}│{}", p.reset, p.reset)
             })
             .collect();
-        let mut left: Vec<Seg> = if awaiting {
-            vec![seg(format!("  enter submit · esc {}", st.esc_hint), p.dim)]
-        } else if !quiet_mode {
-            vec![seg(format!("  {mode_badge}"), mode_tone), seg(" · shift+tab to cycle", p.dim)]
+        let actions: &[&str] = if asking {
+            &[question_action.as_str(), question_action_short.as_str(), "↵ · Esc", "↵"]
+        } else if mention_active {
+            &["↑↓ select · Tab/Enter fill · Esc close", "Tab/Enter fill", "Tab fill", "Tab"]
+        } else if !matches.is_empty() {
+            &["↑↓ select · Tab fill · Esc close", "↑↓ · Tab fill", "Tab fill", "Tab"]
         } else if busy {
-            vec![seg("  enter steer · tab queue", p.dim)]
+            &["Enter steer · Tab queue · Esc stop", "Enter steer · Esc stop", "Esc stop", "Esc"]
+        } else if !st.input.is_empty() {
+            &["Enter send · Shift+Enter newline", "Enter send", "Enter"]
         } else {
-            vec![seg("  ? for shortcuts", p.dim)]
+            &["? for shortcuts", "? help", "?"]
         };
-        if st.view_mode == "transcript" {
-            left.push(seg(" · transcript view", p.dim));
-        }
-        let place: Vec<Seg> =
-            if st.workspace_name.is_empty() { vec![] } else { vec![seg(if st.branch.is_empty() { st.workspace_name.clone() } else { format!("{} ({})", st.workspace_name, st.branch) }, p.dim)] };
-        let footer = Self::band(&left, vec![place, todo_group, goal_group, token_group, model_group, Self::context_group(st, &p)], safe_cols, &p);
+        let footer = Self::composer_footer(st, safe_cols, &p, actions, vec![todo_group, goal_group, token_group, model_group, Self::context_group(st, &p)], asking);
         let mut lines = body;
         lines.push(status_line);
         lines.extend(popup_lines);

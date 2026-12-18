@@ -323,3 +323,24 @@ fn tui_resume_command_does_not_deadlock_renders_single_todo_and_continues_turn()
         panic!("{msg}");
     }
 }
+
+#[test]
+fn workspace_comparison_obeys_native_path_separators_and_preserves_roots() {
+    use goon::session::same_workspace;
+    assert!(same_workspace("/foo/", "/foo"));
+    assert!(!same_workspace("/", ""));
+    #[cfg(windows)]
+    {
+        assert!(same_workspace(r"C:\Work\Foo", "c:/work/FOO/"));
+        assert!(same_workspace(r"\\?\C:\Work\Foo", "C:/Work/Foo"));
+        assert!(same_workspace(r"\\?\UNC\Server\SHARE\Dir", "//server/share/Dir/"));
+        assert!(!same_workspace(r"C:\", "C:"));
+    }
+    #[cfg(target_os = "linux")]
+    assert!(!same_workspace("/café", "/cafe\u{301}"));
+    #[cfg(unix)]
+    {
+        assert!(!same_workspace(r"/foo\", "/foo"));
+        assert!(!same_workspace("/Foo", "/foo"));
+    }
+}

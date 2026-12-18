@@ -84,7 +84,7 @@ Goon giữ nguyên đường dẫn Base URL bạn cấu hình (chỉ tự độn
 ```bash
 goon                                              # Mở giao diện TUI toàn màn hình
 goon resume                                       # Chọn phiên để tiếp tục (thư mục này / mọi dự án), chạy từ bất kỳ đâu
-goon --resume latest                              # Tương đương goon resume
+goon --resume latest                              # Mở phiên mới nhất trong workspace này, không qua bộ chọn
 goon --resume SESSION_UUID -p 'Tiếp tục phần đang làm'
 goon -p 'Đọc repo, tìm nguyên nhân lỗi và sửa; chạy kiểm tra phù hợp'
 goon -m 'YOUR_MODEL_ID' --effort max -p 'Phân tích sâu và tối ưu hiệu năng'
@@ -106,7 +106,10 @@ printf '%s' 'Giải thích các file chính' | goon --read-only
 git diff | goon -p 'Review diff này'              # dữ liệu pipe vào stdin được đính kèm làm ngữ cảnh
 goon -p 'Giải thích lỗi' < build.log               # tương tự với file chuyển hướng
 goon -p 'Viết changelog' -o CHANGELOG.draft.md     # ghi câu trả lời cuối ra file (scripting/CI)
-goon sessions
+goon sessions                                    # Liệt kê phiên của mọi workspace
+goon sessions --here                             # Chỉ liệt kê phiên của workspace hiện tại
+goon sessions --here -C ./du-an --json            # Lọc theo thư mục chỉ định, xuất mảng JSON
+goon sessions --here --search "Tối ưu"           # Tìm theo tiêu đề hoặc tiền tố ID, không tìm nội dung chat
 ```
 
 Mặc định ở chế độ `ask` (yêu cầu chấp thuận khi sửa/ghi file hoặc chạy shell).

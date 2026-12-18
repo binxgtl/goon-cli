@@ -34,9 +34,12 @@ pub fn fnv1a(text: &str) -> u32 {
 
 /// Lowercase alphanumeric/underscore tokens of length >= 2.
 pub fn tokenize(text: &str) -> Vec<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"[a-z0-9_]+").unwrap());
-    re.find_iter(&text.to_lowercase()).map(|m| m.as_str().to_string()).filter(|t| t.len() >= 2).collect()
+    lower_tokens(&text.to_lowercase()).map(str::to_owned).collect()
+}
+
+fn lower_tokens(text: &str) -> impl Iterator<Item = &str> {
+    // Inputs are already Unicode-lowercased. The legacy regex extracted ASCII words only.
+    text.split(|ch: char| !(ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')).filter(|token| token.len() >= 2)
 }
 
 pub struct HashEmbedder;
@@ -44,8 +47,8 @@ pub struct HashEmbedder;
 impl HashEmbedder {
     pub fn embed_one(text: &str) -> Vec<f64> {
         let mut v = vec![0.0f64; EMBEDDING_DIM];
-        for token in tokenize(text) {
-            let hash = fnv1a(&token);
+        for token in lower_tokens(&text.to_lowercase()) {
+            let hash = fnv1a(token);
             let sign = if (hash >> 31) & 1 == 1 { -1.0 } else { 1.0 };
             v[(hash as usize) % EMBEDDING_DIM] += sign;
         }
@@ -558,20 +561,20 @@ impl LexicalIndex {
         if docs.is_empty() {
             return Ok(());
         }
-        let vectors = self.embedder.embed(docs.iter().map(|d| d.chunk.content.clone()).collect(), None).await?;
-        for (i, doc) in docs.into_iter().enumerate() {
-            let id = doc.id.clone().unwrap_or_else(|| format!("{}:{}", doc.chunk.path, doc.chunk.start_line));
+        let mut vectors = self.embedder.embed(docs.iter().map(|d| d.chunk.content.clone()).collect(), None).await?.into_iter();
+        for doc in docs {
+            let id = doc.id.unwrap_or_else(|| format!("{}:{}", doc.chunk.path, doc.chunk.start_line));
             self.clock += 1;
-            let vector = vectors.get(i).cloned().unwrap_or_else(|| vec![0.0; EMBEDDING_DIM]);
+            let vector = vectors.next().unwrap_or_else(|| vec![0.0; EMBEDDING_DIM]);
             self.entries.insert(id, LexicalEntry { chunk: doc.chunk, vector, last_access: self.clock });
         }
         if self.entries.len() > self.capacity {
             let overflow = self.entries.len() - self.capacity;
-            let mut by_access: Vec<(String, u64)> = self.entries.iter().map(|(k, e)| (k.clone(), e.last_access)).collect();
-            by_access.sort_by_key(|(_, a)| *a);
-            for (k, _) in by_access.into_iter().take(overflow) {
-                self.entries.shift_remove(&k);
-            }
+            // Every access gets a unique timestamp. Keep survivors in insertion order in one pass
+            // instead of shifting the entire IndexMap once per evicted document.
+            let mut clocks: Vec<_> = self.entries.values().map(|e| e.last_access).collect();
+            let cutoff = *clocks.select_nth_unstable(overflow).1;
+            self.entries.retain(|_, entry| entry.last_access >= cutoff);
         }
         Ok(())
     }
@@ -593,20 +596,28 @@ impl LexicalIndex {
         let vectors = self.embedder.embed(vec![query.to_string()], None).await?;
         let Some(qv) = vectors.into_iter().next() else { return Ok(vec![]) };
         let mut scored = vec![];
-        for e in self.entries.values_mut() {
+        let mut has_nan = false;
+        for (order, e) in self.entries.values_mut().enumerate() {
             self.clock += 1;
             e.last_access = self.clock;
             let score = cosine_similarity(&qv, &e.vector);
             if score < self.threshold {
                 continue;
             }
-            scored.push(RetrievedChunk { chunk: e.chunk.clone(), score });
+            has_nan |= score.is_nan();
+            scored.push((score, &e.chunk, order));
         }
-        scored.sort_by(|a, b| {
-            b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then_with(|| locale_cmp(&a.chunk.path, &b.chunk.path)).then(a.chunk.start_line.cmp(&b.chunk.start_line))
-        });
-        scored.truncate(k);
-        Ok(scored)
+        let compare = |a: &(f64, &Chunk, usize), b: &(f64, &Chunk, usize)| {
+            b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| locale_cmp(&a.1.path, &b.1.path)).then_with(|| a.1.start_line.cmp(&b.1.start_line)).then_with(|| a.2.cmp(&b.2))
+        };
+        // Use the original full stable sort for malformed custom embeddings returning NaN.
+        // Otherwise the insertion ordinal makes border ties deterministic even after partitioning.
+        if !has_nan && k < scored.len() {
+            scored.select_nth_unstable_by(k, compare);
+            scored.truncate(k);
+        }
+        scored.sort_by(compare);
+        Ok(scored.into_iter().take(k).map(|(score, chunk, _)| RetrievedChunk { chunk: chunk.clone(), score }).collect())
     }
 }
 
@@ -660,6 +671,26 @@ mod tests {
         assert!(!is_ignored("keep.log", &rules));
         assert!(is_ignored("docs/a/b.md", &rules));
         assert!(!is_ignored("src/docs/a.md", &rules));
+    }
+
+    #[test]
+    fn borrowed_tokens_match_unicode_lowercasing_and_ascii_boundaries() {
+        // Kelvin sign and dotted capital I illustrate why ASCII-lowercasing the input is not equivalent.
+        let source = "Key İndex ALPHA_3 é2na 42__ á δΣΣ _ I a z9 HTML";
+        assert_eq!(tokenize(source), ["key", "ndex", "alpha_3", "2na", "42__", "z9", "html"]);
+        assert_eq!(HashEmbedder::embed_one(source), HashEmbedder::embed_one("key ndex alpha_3 2na 42__ z9 html"));
+    }
+
+    #[tokio::test]
+    async fn batched_eviction_keeps_updated_ids_and_exact_score_ties_keep_insertion_order() {
+        let doc = |id: usize, name: &str| AddDocument { id: Some(id.to_string()), chunk: Chunk { path: "same.rs".into(), start_line: 1, end_line: 1, content: name.into() } };
+        let mut idx = LexicalIndex::new(None, Some(3), None);
+        idx.add(vec![doc(0, "old"), doc(1, "first"), doc(2, "second")]).await.unwrap();
+        idx.add(vec![doc(1, "refreshed"), doc(3, "third"), doc(4, "fourth")]).await.unwrap();
+        // All three have score zero for this one-letter (discarded) query and identical source coordinates.
+        let names = |hits: Vec<RetrievedChunk>| hits.into_iter().map(|hit| hit.chunk.content).collect::<Vec<_>>();
+        assert_eq!(names(idx.retrieve("x", 2).await.unwrap()), ["refreshed", "third"]);
+        assert_eq!(names(idx.retrieve("x", 8).await.unwrap()), ["refreshed", "third", "fourth"]);
     }
 
     #[tokio::test]

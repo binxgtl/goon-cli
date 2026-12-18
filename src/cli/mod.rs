@@ -621,12 +621,82 @@ pub async fn main(argv: Vec<String>) -> i32 {
     exit_code()
 }
 
+/// The desktop sidecar accepts one explicitly configured read-only turn, not normal CLI
+/// subcommands or implicitly loaded configuration. Validate before touching any user data.
+fn studio_config(values: &Parsed) -> Result<Config> {
+    if !values.flag("read-only") {
+        bail!("--studio requires --read-only.");
+    }
+    if !values.positionals.is_empty() {
+        bail!("--studio accepts only a prompt via stdin or --prompt, not subcommands.");
+    }
+    const ALLOWED: &[&str] = &[
+        "studio",
+        "json",
+        "read-only",
+        "no-tui",
+        "no-mcp",
+        "no-subagents",
+        "no-verify",
+        "no-event-log",
+        "cwd",
+        "provider",
+        "base-url",
+        "model",
+        "prompt",
+        "effort",
+        "context-window",
+        "max-output-tokens",
+        "run-token-budget",
+        "timeout-ms",
+        "max-time-ms",
+    ];
+    if let Some(flag) = values.values.keys().find(|k| !ALLOWED.contains(&k.as_str())) {
+        bail!("--studio does not support --{flag}.");
+    }
+    for flag in ["cwd", "provider", "model"] {
+        if values.str(flag).is_none_or(|x| x.trim().is_empty()) {
+            bail!("--studio requires an explicit --{flag}.");
+        }
+    }
+    let mut overrides = config_overrides(values);
+    let base = values
+        .str("base-url")
+        .or_else(|| std::env::var("GOON_STUDIO_BASE_URL").ok())
+        .filter(|url| !url.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("--studio requires an explicit --base-url or GOON_STUDIO_BASE_URL."))?;
+    overrides.insert("baseUrl".into(), json!(base));
+    let mut config = config::parse_config(&Value::Object(overrides))?;
+    let base = config.base_url.as_deref().expect("explicit Studio URL");
+    let url = url::Url::parse(base).map_err(|_| anyhow::anyhow!("Invalid Studio provider URL."))?;
+    if !["http", "https"].contains(&url.scheme()) || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+        bail!("Studio provider URL must be HTTP(S), without credentials, query or fragment.");
+    }
+    let loopback = match url.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    if url.scheme() == "http" && !loopback {
+        bail!("Studio provider URL requires HTTPS except for a loopback endpoint.");
+    }
+    config.verify.enabled = false;
+    config.studio_scoped_context = true;
+    Ok(config)
+}
+
 async fn main_inner(argv: Vec<String>) -> Result<()> {
-    if argv.first().map(String::as_str) == Some("mcp") && argv.get(1).map(String::as_str) == Some("add") {
+    if argv.first().map(String::as_str) == Some("mcp") && argv.get(1).map(String::as_str) == Some("add") && !argv.iter().take_while(|arg| arg.as_str() != "--").any(|arg| arg == "--studio") {
         return mcp_add(&argv).await;
     }
     let values = parse_args(&argv, MAIN_OPTIONS, true)?;
     ctx().json.store(values.flag("json"), Ordering::SeqCst);
+    if values.flag("studio") {
+        let config = studio_config(&values)?;
+        let policy = crate::policy::resolve_execution_policy(&config, false, &[]);
+        return app::run_session(values, config, policy).await;
+    }
     if values.flag("help") {
         stdout_write(&crate::help::help());
         return Ok(());
@@ -635,12 +705,21 @@ async fn main_inner(argv: Vec<String>) -> Result<()> {
         stdout_write(&format!("goon cli {}\n", crate::version::VERSION));
         return Ok(());
     }
-    let overrides = config_overrides(&values);
-    let config = config::load_config(&overrides)?;
-    let policy = crate::policy::resolve_execution_policy(&config, values.flag("allow-net"), &values.list("allow-net-hosts"));
     let positionals = values.positionals.clone();
     let first = positionals.first().map(String::as_str);
     let cwd_flag = values.str("cwd");
+    if first == Some("sessions") {
+        return sessions_command(cwd_flag.as_deref(), values.flag("here"), values.str("search").as_deref(), values.flag("json"));
+    }
+    if values.flag("here") {
+        bail!("--here is only supported by goon sessions.");
+    }
+    if values.has("search") {
+        bail!("--search is only supported by goon sessions.");
+    }
+    let overrides = config_overrides(&values);
+    let config = config::load_config(&overrides)?;
+    let policy = crate::policy::resolve_execution_policy(&config, values.flag("allow-net"), &values.list("allow-net-hosts"));
     let flag_cwd = || std::path::absolute(cwd_flag.clone().unwrap_or_else(|| ".".into())).unwrap_or_else(|_| PathBuf::from("."));
 
     if first == Some("mcp") {
@@ -665,16 +744,6 @@ async fn main_inner(argv: Vec<String>) -> Result<()> {
     if first == Some("doctor") {
         return doctor_command(&config, flag_cwd()).await;
     }
-    if first == Some("sessions") {
-        let list = crate::session::SessionStore::list(&config::data_dir().join("sessions"))?;
-        if values.flag("json") {
-            stdout_write(&format!("{}\n", stringify(&serde_json::to_value(&list)?)));
-        } else {
-            let lines: Vec<String> = list.iter().map(|s| format!("{}  {}  {}{}  {}", s.id, s.updated_at, s.model, s.title.as_ref().map(|t| format!("  [{t}]")).unwrap_or_default(), s.cwd)).collect();
-            stdout_write(&format!("{}\n", lines.join("\n")));
-        }
-        return Ok(());
-    }
     if first == Some("replay") {
         let Some(target) = positionals.get(1) else {
             bail!("Usage: goon replay <session-id|prefix|event-log-path> [--json] [--envelopes] [--rebuild-session]");
@@ -689,6 +758,61 @@ async fn main_inner(argv: Vec<String>) -> Result<()> {
         }
     }
     app::run_session(values, config, policy).await
+}
+
+fn sessions_command(cwd: Option<&str>, here: bool, search: Option<&str>, json_out: bool) -> Result<()> {
+    use crate::session::{same_workspace, SessionStore};
+    use unicode_normalization::UnicodeNormalization;
+
+    let query = search.map(str::trim);
+    if query == Some("") {
+        bail!("--search needs a non-empty title or session ID prefix.");
+    }
+
+    let workspace = if here {
+        let path = config::realpath(Path::new(cwd.unwrap_or(".")))?;
+        if !path.is_dir() {
+            bail!("Not a workspace directory: {}", path.display());
+        }
+        Some(path)
+    } else {
+        None
+    };
+    let mut list = SessionStore::list(&config::data_dir().join("sessions"))?;
+    if let Some(workspace) = &workspace {
+        let cwd = workspace.to_string_lossy();
+        list.retain(|session| same_workspace(&session.cwd, &cwd));
+    }
+    if let Some(query) = query {
+        fn normalized_search(text: &str) -> String {
+            // Normalize canonically equivalent accents and match the title as shown in the terminal.
+            terminal_text(text).split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase().nfc().collect()
+        }
+        let id_prefix = query.to_ascii_lowercase();
+        let title_filter = normalized_search(query);
+        if title_filter.is_empty() {
+            bail!("--search needs a non-empty title or session ID prefix.");
+        }
+        list.retain(|session| session.id.to_ascii_lowercase().starts_with(&id_prefix) || session.title.as_deref().is_some_and(|title| normalized_search(title).contains(&title_filter)));
+    }
+    if json_out {
+        stdout_write(&format!("{}\n", stringify(&serde_json::to_value(&list)?)));
+    } else if query.is_some() && list.is_empty() {
+        stdout_write(if here { "No matching sessions in this workspace.\n" } else { "No matching sessions.\n" });
+    } else if here && list.is_empty() {
+        stdout_write("No saved sessions in this workspace.\n");
+    } else {
+        let lines: Vec<String> = list
+            .iter()
+            .map(|s| {
+                let title = s.title.as_ref().map(|t| format!("  [{t}]")).unwrap_or_default();
+                let row = format!("{}  {}  {}{title}  {}", s.id, s.updated_at, s.model, s.cwd);
+                terminal_text(&row).replace(['\t', '\n'], " ")
+            })
+            .collect();
+        stdout_write(&format!("{}\n", lines.join("\n")));
+    }
+    Ok(())
 }
 
 fn workflow_command(sub: &str, positionals: &[String], ws: &Path, json_out: bool) -> Result<Option<Result<()>>> {

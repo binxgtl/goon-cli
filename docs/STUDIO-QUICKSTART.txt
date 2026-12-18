@@ -1,0 +1,58 @@
+GOON STUDIO · WINDOWS x64
+=========================
+Bắt đầu / Getting started
+
+1. Bấm phải tệp ZIP → Extract All (Giải nén tất cả). Không chạy trực tiếp trong ZIP.
+2. Giữ Goon-Studio.exe và goon.exe trong cùng thư mục, rồi mở Goon-Studio.exe.
+3. Dùng chế độ ngoại tuyến để xem tổng quan thư mục mà không cần API key. Chỉ chọn workspace bạn
+   muốn dùng. Chế độ dùng model thật cần provider bạn tin tưởng và cấu hình riêng.
+
+Extract the entire ZIP before opening Goon-Studio.exe. Keep goon.exe beside it.
+The app uses a local window/browser; local workspace summaries require no provider or API key.
+This portable preview does not install system services or require administrator
+rights. Close the app when done. Keep your provider credentials private.
+
+Chạy với API riêng / Optional live API
+Chế độ ngoại tuyến không cần key. Chế độ API thật chỉ đọc: khi bạn yêu cầu,
+câu hỏi và nội dung tệp liên quan trong workspace đã chọn có thể được gửi đến
+provider. Chỉ chọn thư mục và endpoint bạn tin tưởng; để ngoài các tệp bí mật.
+Read-only protects against edits, not disclosure to the provider. Local
+workspace summaries do not use the provider. Studio does not reuse keys saved
+in the CLI credential store. Use the matching goon.exe shipped in this ZIP.
+
+Đóng Studio cũ. Mở PowerShell mới trong thư mục đã giải nén; ví dụ sau dành
+cho API tương thích OpenAI Chat Completions. Enter the provider’s actual HTTPS
+API root and exact model ID. The secret prompt does not show or save the key.
+
+  $env:GOON_PROVIDER = 'openai-compatible'
+  $env:GOON_BASE_URL = Read-Host 'HTTPS API base URL'
+  $env:GOON_MODEL = Read-Host 'Model ID'
+  $secret = Read-Host 'API key' -AsSecureString
+  try {
+    $env:GOON_API_KEY = [System.Net.NetworkCredential]::new('', $secret).Password
+    Start-Process -FilePath .\Goon-Studio.exe
+  } finally {
+    Remove-Item Env:GOON_API_KEY -ErrorAction SilentlyContinue
+    $secret.Dispose()
+  }
+
+Kiểm tra provider/model hiển thị trong Studio trước khi gửi lời nhắn. Key được
+truyền cho tiến trình Studio mới mở, không ghi vào tệp; đóng Studio khi xong.
+For Responses or Anthropic APIs use the corresponding GOON_PROVIDER value
+(openai-responses or anthropic) and the API root for that protocol.
+
+CLI • PowerShell (trong thư mục đã giải nén / from the extracted folder):
+  .\goon.exe --version
+  .\goon.exe --help
+  .\goon.exe --stub --read-only --no-mcp --no-subagents -p "Hello"
+  .\goon.exe
+
+Bản preview không ký số / Unsigned preview
+Only run files you trust. Do not disable Windows security warnings or enterprise
+policy. Compare the archive SHA-256 to the separately supplied digest:
+  Get-FileHash -Algorithm SHA256 .\Goon-Studio-*.zip
+A hash confirms integrity against that digest, not the publisher's identity.
+BUILD.json identifies the source revision. SHA256SUMS.txt lists the files.
+
+Gỡ bản portable / Remove: close both programs and delete the extracted folder.
+Your local sessions/configuration are separate and are not removed with the app.

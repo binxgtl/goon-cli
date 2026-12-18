@@ -13,7 +13,8 @@ Usage: goon [options] [prompt]
        goon dag <goal>
        goon setup
        goon init --provider openai-compatible --base-url URL --model MODEL [--effort LEVEL]
-       goon doctor | sessions
+       goon doctor
+       goon sessions [--here] [-C DIRECTORY] [--search TEXT] [--json]
        goon replay <ID|prefix|log-path> [--json] [--envelopes] [--rebuild-session]
        goon mcp list | check [name] | get <name> | add <name> ... | remove <name> | import-codex [name...]
 
@@ -55,6 +56,10 @@ Options:
   -o, --output-last-message FILE  Also write the final answer of a -p run to FILE
   -h, --help                 Show help
   -v, -V, --version          Show version
+
+Session listing: --here limits results to the current workspace (or -C DIRECTORY).
+Search saved session titles or ID prefixes with --search TEXT (case-insensitive).
+Without --here, goon sessions lists all workspaces.
 
 Piping: with -p, text piped on stdin is attached as context, e.g.
   git diff | goon -p 'review this diff'      goon -p 'explain' < error.log

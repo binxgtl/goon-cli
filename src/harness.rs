@@ -4,7 +4,9 @@
 
 use crate::config::RuntimeConfig;
 use crate::config::VerifyPolicy;
-use crate::context::{build_goal_budget_limit_prompt, compact_if_needed, compact_now, estimated_tokens, expand_file_mentions, recap_session, system_prompt, MentionOptions, SystemPromptCache};
+use crate::context::{
+    build_goal_budget_limit_prompt, compact_if_needed, compact_now, estimated_tokens, expand_file_mentions, recap_session, system_prompt, ExpandedMentions, MentionOptions, SystemPromptCache,
+};
 use crate::context_budget::{allocate_context_budget, prepare_context_budget, render_memory_context, ContextBudgetConfig, MemoryPromptContext};
 use crate::cost::{create_run_budget, format_duration_ms, to_usage_split, CostLedger, SharedBudget, UsageSplit};
 use crate::errors::safe_error;
@@ -415,7 +417,7 @@ impl Harness {
         let session_id = store.id();
         let model = match model {
             Some(m) => m,
-            None => create_model(&config, Some(&session_id))?,
+            None => create_model(&config, (!config.studio_scoped_context).then_some(session_id.as_str()))?,
         };
         let own_ledger = CostLedger::from_config(&config, Some(&config.model)).map_err(|e| anyhow!(e.0))?;
         let cost_ledger = tools.cost_ledger().unwrap_or(own_ledger);
@@ -557,6 +559,14 @@ impl Harness {
         }
     }
 
+    fn expand_mentions(&self, prompt: &str, options: &MentionOptions) -> ExpandedMentions {
+        if self.config.studio_scoped_context {
+            ExpandedMentions { expanded_prompt: prompt.to_owned(), attached_paths: vec![], image_parts: vec![] }
+        } else {
+            expand_file_mentions(prompt, &self.tools.files, options)
+        }
+    }
+
     /// Accept steering only while a run owns the conversation. Otherwise the caller retains
     /// the prompt in its next-turn queue. File/image mentions follow normal submission rules.
     pub fn steer(&self, prompt: &str) -> Result<bool> {
@@ -568,9 +578,8 @@ impl Harness {
             bail!("Prompt exceeds 1 MiB.");
         }
         let untrusted = *self.untrusted_prompts.lock().unwrap();
-        let expanded = expand_file_mentions(
+        let expanded = self.expand_mentions(
             prompt,
-            &self.tools.files,
             &MentionOptions {
                 model: Some(&self.config.model),
                 supports_vision: None,
@@ -634,7 +643,7 @@ impl Harness {
             (s.messages.clone(), s.goal.clone())
         };
         repair_interrupted(&mut history);
-        let expanded = expand_file_mentions(question, &self.tools.files, &MentionOptions { model: Some(&self.config.model), ..Default::default() });
+        let expanded = self.expand_mentions(question, &MentionOptions { model: Some(&self.config.model), ..Default::default() });
         history.push(json!({ "role": "user", "content": format!("[Ephemeral Side Question (/btw) — answer concisely without modifying session state]:\n{}", expanded.expanded_prompt) }));
         let sys = system_prompt(&self.config, true, false, false, goal.as_ref(), None)?;
         let request = ModelRequest {
@@ -1180,11 +1189,7 @@ impl Harness {
         let budget_config = ContextBudgetConfig::from_config(&self.config);
         let pre = allocate_context_budget(&budget_config, "");
         let untrusted = *self.untrusted_prompts.lock().unwrap();
-        let expanded = expand_file_mentions(
-            prompt,
-            &self.tools.files,
-            &MentionOptions { model: Some(&self.config.model), supports_vision: None, allow_outside_workspace: !untrusted, max_chars: pre.files as usize * 3 },
-        );
+        let expanded = self.expand_mentions(prompt, &MentionOptions { model: Some(&self.config.model), supports_vision: None, allow_outside_workspace: !untrusted, max_chars: pre.files as usize * 3 });
         {
             let mut s = self.store.session.lock().unwrap();
             if expanded.image_parts.is_empty() {

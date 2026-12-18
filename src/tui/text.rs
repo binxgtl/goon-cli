@@ -401,6 +401,34 @@ pub fn slice_visible(text: &str, max_cols: usize) -> String {
     out
 }
 
+/// Clean a single-line display field while retaining the column spacing in metadata/filter input.
+pub(super) fn display_field(text: &str) -> String {
+    terminal_text(&strip_vt_complete(text)).replace(['\n', '\r', '\t'], " ")
+}
+
+/// Keep the editing end of a single-line field visible without splitting a grapheme.
+/// The ellipsis is decorative; the underlying filter is never shortened.
+pub(super) fn visible_suffix(text: &str, cols: usize) -> String {
+    let text = display_field(text);
+    if visible_length(&text) <= cols {
+        return text;
+    }
+    if cols == 0 {
+        return String::new();
+    }
+    let mut start = text.len();
+    let mut room = cols - 1;
+    for (at, grapheme) in text.grapheme_indices(true).rev() {
+        let width = UnicodeWidthStr::width(grapheme);
+        if width > room {
+            break;
+        }
+        start = at;
+        room -= width;
+    }
+    format!("…{}", &text[start..])
+}
+
 /// Clips a line to `cols` visible columns, omitting trailing SGR reset when styling is disabled.
 pub fn clip_line(line: &str, cols: usize, styled: bool) -> String {
     if !styled {

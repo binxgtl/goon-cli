@@ -71,6 +71,18 @@ pub struct PromptHistory {
     secrets: Vec<String>,
 }
 
+/// Position the cursor at `offset` and tell whether a JSONL record can start there.
+fn seek_record_boundary(file: &mut File, offset: u64) -> std::io::Result<bool> {
+    if offset == 0 {
+        file.seek(SeekFrom::Start(0))?;
+        return Ok(true);
+    }
+    file.seek(SeekFrom::Start(offset - 1))?;
+    let mut previous = [0];
+    file.read_exact(&mut previous)?;
+    Ok(previous[0] == b'\n')
+}
+
 impl PromptHistory {
     pub fn new(data_dir: &Path, session_id: &str, secrets: Vec<String>) -> Self {
         Self { path: data_dir.join("history.jsonl"), session_id: session_id.into(), secrets }
@@ -84,12 +96,12 @@ impl PromptHistory {
         };
         file.lock_shared()?;
         let start = file.metadata()?.len().saturating_sub(MAX_READ_BYTES);
-        file.seek(SeekFrom::Start(start))?;
+        let at_boundary = seek_record_boundary(&mut file, start)?;
         let mut bytes = Vec::new();
         file.take(MAX_READ_BYTES).read_to_end(&mut bytes)?;
         let text = String::from_utf8_lossy(&bytes);
         let mut entries: Vec<String> =
-            text.lines().skip(usize::from(start > 0)).filter_map(|line| serde_json::from_str::<Entry>(line).ok()).map(|e| self.clean(&e.text)).filter(|s| !s.trim().is_empty()).collect();
+            text.lines().skip(usize::from(!at_boundary)).filter_map(|line| serde_json::from_str::<Entry>(line).ok()).map(|e| self.clean(&e.text)).filter(|s| !s.trim().is_empty()).collect();
         if entries.len() > MAX_ENTRIES {
             entries.drain(..entries.len() - MAX_ENTRIES);
         }
@@ -120,8 +132,14 @@ impl PromptHistory {
         }
         let mut file = options.open(&self.path)?;
         file.lock()?;
-        file.seek(SeekFrom::End(0))?;
-        let mut record = serde_json::to_vec(&Entry { session_id: self.session_id.clone(), ts: crate::jsutil::now_millis(), text })?;
+        let end = file.metadata()?.len();
+        let mut record = Vec::new();
+        // If the previous writer stopped mid-line, isolate its tail instead of joining two
+        // JSON objects into one invalid line and losing the first prompt after recovery.
+        if !seek_record_boundary(&mut file, end)? {
+            record.push(b'\n');
+        }
+        serde_json::to_writer(&mut record, &Entry { session_id: self.session_id.clone(), ts: crate::jsutil::now_millis(), text })?;
         record.push(b'\n');
         file.write_all(&record)?;
         Ok(())
@@ -157,6 +175,34 @@ mod tests {
         assert_eq!(loaded.len(), MAX_ENTRIES);
         assert_eq!(loaded.first().unwrap(), "prompt 10");
         assert_eq!(loaded.last().unwrap(), "prompt 1009");
+    }
+
+    #[test]
+    fn append_starts_a_new_record_after_an_unterminated_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = PromptHistory::new(dir.path(), "session", vec![]);
+        // A valid but unterminated record should be preserved; an interrupted one should
+        // not swallow the next prompt.
+        std::fs::write(&history.path, r#"{"session_id":"s","ts":1,"text":"kept"}"#).unwrap();
+        history.append("next").unwrap();
+        let mut file = OpenOptions::new().append(true).open(&history.path).unwrap();
+        file.write_all(br#"{"session_id":"s","ts":2,"text":"unfinished"#).unwrap();
+        drop(file);
+        history.append("after interruption").unwrap();
+        assert_eq!(history.load().unwrap(), ["kept", "next", "after interruption"]);
+    }
+
+    #[test]
+    fn tail_window_includes_a_complete_first_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = PromptHistory::new(dir.path(), "s", vec![]);
+        let first = b"{\"session_id\":\"s\",\"ts\":1,\"text\":\"at boundary\"}\n";
+        let mut bytes = b"older record\n".to_vec();
+        bytes.extend_from_slice(first);
+        // Pad with one corrupt line to hit the read cap without displacing the prompt.
+        bytes.resize(b"older record\n".len() + MAX_READ_BYTES as usize, b' ');
+        std::fs::write(&history.path, bytes).unwrap();
+        assert_eq!(history.load().unwrap(), ["at boundary"]);
     }
 
     #[test]

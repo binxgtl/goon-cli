@@ -502,6 +502,7 @@ pub struct WorkspaceFiles {
     pub root: PathBuf,
     state: Mutex<FilesState>,
     unrestricted: Mutex<Arc<AtomicBool>>,
+    strict_read_root: bool,
 }
 
 #[derive(Clone)]
@@ -517,9 +518,18 @@ struct Slot {
 
 impl WorkspaceFiles {
     pub fn new(root: &Path) -> Self {
+        Self::with_root_matching(root, false)
+    }
+
+    /// Studio uses exact native path components for a stricter workspace boundary.
+    pub fn scoped_read_root(root: &Path) -> Self {
+        Self::with_root_matching(root, true)
+    }
+
+    fn with_root_matching(root: &Path, strict_read_root: bool) -> Self {
         let absolute = resolve_lexical(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")), &root.to_string_lossy());
         let canonical = std::fs::canonicalize(&absolute).map(crate::config::strip_verbatim).unwrap_or(absolute);
-        WorkspaceFiles { root: canonical, state: Mutex::new(FilesState::default()), unrestricted: Mutex::new(Arc::new(AtomicBool::new(false))) }
+        WorkspaceFiles { root: canonical, state: Mutex::new(FilesState::default()), unrestricted: Mutex::new(Arc::new(AtomicBool::new(false))), strict_read_root }
     }
 
     pub fn set_unrestricted(&self, value: bool) {
@@ -659,6 +669,14 @@ impl WorkspaceFiles {
     }
 
     fn assert_within(&self, file: &Path) -> Result<()> {
+        if self.strict_read_root {
+            // Canonical paths are checked after lexical paths. Be conservative about differently
+            // spelled paths, including distinct case-sensitive directories on Windows.
+            if !file.starts_with(&self.root) {
+                bail!("File path escapes the workspace.");
+            }
+            return Ok(());
+        }
         if self.is_unrestricted() {
             return Ok(());
         }
@@ -1207,6 +1225,14 @@ impl WorkspaceFiles {
 
     /// Portable literal search used when ripgrep is unavailable.
     pub fn fallback_search(&self, query: &str, path: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<String> {
+        self.fallback_search_impl(query, path, cancel, false)
+    }
+
+    pub fn fallback_search_scoped(&self, query: &str, path: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<String> {
+        self.fallback_search_impl(query, path, cancel, true)
+    }
+
+    fn fallback_search_impl(&self, query: &str, path: &str, cancel: &tokio_util::sync::CancellationToken, scoped: bool) -> Result<String> {
         let start = self.path(path)?;
         let mut queue = std::collections::VecDeque::from([start]);
         let mut hits: Vec<String> = vec![];
@@ -1218,6 +1244,9 @@ impl WorkspaceFiles {
             }
             if cancel.is_cancelled() {
                 bail!("Cancelled.");
+            }
+            if scoped && !std::fs::canonicalize(&dir).map(crate::config::strip_verbatim).is_ok_and(|p| p.starts_with(&self.root)) {
+                continue;
             }
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
             let mut entries: Vec<_> = entries.flatten().collect();
@@ -1238,6 +1267,9 @@ impl WorkspaceFiles {
                     continue;
                 }
                 if !kind.is_file() {
+                    continue;
+                }
+                if scoped && !std::fs::canonicalize(&file).map(crate::config::strip_verbatim).is_ok_and(|p| p.starts_with(&self.root)) {
                     continue;
                 }
                 let Ok(text) = self.text(&file) else { continue };

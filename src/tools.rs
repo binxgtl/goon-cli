@@ -139,6 +139,7 @@ pub struct RegistryFlags {
     pub unrestricted: bool,
     pub allow_peer_tools_in_read_only: bool,
     pub only_peer_tools: bool,
+    pub portable_search_only: bool,
 }
 
 pub fn sanitize_bash_command(command: &str) -> String {
@@ -897,7 +898,15 @@ impl ToolRegistry {
     /// Tool specs offered to the model in the current mode.
     pub fn schemas(&self) -> Vec<ToolSpec> {
         let defs = self.definitions.read().unwrap().clone();
-        defs.iter().filter(|(n, d)| self.is_exposed(n, d)).map(|(n, d)| ToolSpec { name: n.clone(), description: d.description.clone(), parameters: d.schema.clone() }).collect()
+        let portable_only = self.flags().portable_search_only;
+        defs.iter()
+            .filter(|(n, d)| self.is_exposed(n, d))
+            .map(|(n, d)| ToolSpec {
+                name: n.clone(),
+                description: if portable_only && n == "search" { "Search for literal text inside a workspace directory, with bounded results.".into() } else { d.description.clone() },
+                parameters: d.schema.clone(),
+            })
+            .collect()
     }
 
     /// Validators for the exposed tools (the AI SDK parses tool-call input before the harness sees it).
@@ -1040,6 +1049,9 @@ impl ToolRegistry {
             "read_file" => self.files.read(&s("path"), n("offset", 1) as usize, n("lines", 200) as usize),
             "list_files" => self.files.list(&s("path")),
             "search" => {
+                if self.flags().portable_search_only {
+                    return self.files.fallback_search_scoped(&s("query"), &s("path"), cancel);
+                }
                 let path = self.files.path(&s("path"))?;
                 let rel = self.files.rel(&path);
                 let target = if rel.is_empty() { ".".to_string() } else { rel };

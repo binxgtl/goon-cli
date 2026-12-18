@@ -2583,18 +2583,11 @@ impl App {
         }
         let outcome: Result<()> = async {
             let candidates = if folder.is_empty() { &project } else { &folder };
-            let prefix = arg.to_lowercase();
-            let hexish = Regex::new(r"(?i)^[0-9a-f]{4,}$").unwrap().is_match(&arg);
-            let target_match = match arg.parse::<usize>().ok().filter(|n| *n >= 1 && *n <= candidates.len() && !hexish && arg.chars().all(|c| c.is_ascii_digit())) {
+            let is_index = (1..=3).contains(&arg.len()) && arg.bytes().all(|b| b.is_ascii_digit());
+            let target_match = match arg.parse::<usize>().ok().filter(|n| *n >= 1 && *n <= candidates.len() && is_index) {
                 Some(n) => candidates[n - 1].id.clone(),
                 None if arg == "latest" => candidates.iter().find(|s| s.id != current).or(candidates.first()).map(|s| s.id.clone()).unwrap_or_else(|| arg.clone()),
-                None => all
-                    .iter()
-                    .find(|s| s.id.to_lowercase() == prefix)
-                    .or_else(|| folder.iter().find(|s| s.id.to_lowercase().starts_with(&prefix)))
-                    .or_else(|| all.iter().find(|s| s.id.to_lowercase().starts_with(&prefix)))
-                    .map(|s| s.id.clone())
-                    .unwrap_or_else(|| arg.clone()),
+                None => crate::session::match_resume_id(&all, &cwd_text, &arg)?.map(|s| s.id.clone()).unwrap_or_else(|| arg.clone()),
             };
             if target_match == current {
                 self.display(&format!("Already in session {}.\n", take_chars(&current, 8)));

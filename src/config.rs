@@ -76,6 +76,8 @@ pub struct Config {
     pub stub: bool,
     pub stub_fixture: Option<String>,
     pub memory_enabled: bool,
+    /// Internal single-turn desktop bridge. Never loaded from or saved to user configuration.
+    pub studio_scoped_context: bool,
     pub rag_enabled: bool,
     pub rag_top_k: u64,
     pub rag_capacity: u64,
@@ -513,6 +515,7 @@ pub fn parse_config(value: &Value) -> Result<Config> {
         stub,
         stub_fixture,
         memory_enabled,
+        studio_scoped_context: false,
         rag_enabled,
         rag_top_k,
         rag_capacity,
@@ -726,6 +729,9 @@ pub fn resolve_api_key(config: &Config) -> Option<String> {
         if !t.is_empty() {
             return Some(t.to_string());
         }
+    }
+    if config.studio_scoped_context {
+        return None;
     }
     let stored = load_credentials();
     if let Some(found) = stored.get(&config.key_env).and_then(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
@@ -1052,6 +1058,9 @@ pub fn resolve_runtime(config: &Config, cwd: &Path) -> Result<RuntimeConfig> {
         bail!("Missing model. Run \"goon setup\" or \"goon init --model MODEL --base-url URL\".");
     };
     let Some(api_key) = resolve_api_key(config) else {
+        if config.studio_scoped_context {
+            bail!("Missing GOON_API_KEY for Studio. Supply it in the desktop launch environment.");
+        }
         bail!("Missing {}. Run \"goon setup\" or set {} in your shell.", config.key_env, config.key_env);
     };
     let base_url = config.base_url.as_deref().map(normalize_gateway_url).unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_string());

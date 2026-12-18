@@ -914,11 +914,176 @@ async fn picker_filters_switches_tabs_and_resolves() {
     let ui = tty.ui.clone();
     let pick = tokio::spawn(async move { ui.pick("Resume", tabs, 0, "resume").await });
     tokio::time::sleep(Duration::from_millis(5)).await;
-    assert!(tty.frame().contains("This folder 1"));
+    assert!(tty.frame().contains("[This folder 1]"));
+    assert!(tty.frame().contains("←→ tabs"));
     tty.key("right");
     tty.text("bet");
     tty.key("return");
     assert_eq!(pick.await.unwrap().unwrap().1.id, "b");
+}
+
+#[tokio::test]
+async fn compact_picker_keeps_active_tab_filter_tail_and_item_visible_without_overflow() {
+    for (cols, height) in [(4, 4), (12, 5), (28, 7), (40, 12)] {
+        let tty = Tty::new(cols, height);
+        tty.ui.set_theme_mode(ThemeMode::None);
+        let item = PickerItem {
+            id: "one".into(),
+            label: "pick me 界面".into(),
+            detail: Some("C:\\long\\project\\path\\to\\my folder   12345678".into()),
+            meta: Some("project   yesterday".into()),
+            ..Default::default()
+        };
+        let tabs = vec![PickerTab { label: "Inactive first workspace".into(), items: Vec::new(), empty: None }, PickerTab { label: "Active".into(), items: vec![item], empty: None }];
+        let ui = tty.ui.clone();
+        let picking = tokio::spawn(async move { ui.pick("Pick a previous session", tabs, 1, "resume").await });
+        while !tty.ui.is_picking() {
+            tokio::task::yield_now().await;
+        }
+        let check_frame = || {
+            let frame = tty.frame();
+            let screen = rows(&frame);
+            assert_eq!(screen.len(), height, "{frame}");
+            assert!(screen.iter().all(|s| !s.contains('\n') && visible_length(s) < cols), "{frame}");
+            frame
+        };
+        let frame = check_frame();
+        assert!(frame.contains("› "), "{frame}");
+        if cols >= 12 {
+            assert!(frame.contains("Active"), "{frame}");
+            assert!(frame.contains("pick me"), "{frame}");
+            assert!(frame.contains("←→"), "{frame}");
+        }
+        if cols >= 28 {
+            assert!(frame.contains("my folder   12345678"), "{frame}");
+        }
+        tty.text("a-long-filter-that-does-not-match-");
+        tty.text("界👩‍💻");
+        let frame = check_frame();
+        if cols >= 12 {
+            assert!(frame.contains("…") && frame.contains("界👩‍💻"), "{frame}");
+        }
+        tty.key("escape");
+        assert!(picking.await.unwrap().is_none());
+        tty.ui.close();
+    }
+    assert_eq!(super::text::visible_suffix("a   b ", 8), "a   b ");
+    assert_eq!(super::text::visible_suffix("abc👩‍💻", 3), "…👩‍💻");
+}
+
+#[tokio::test]
+async fn compact_completions_show_the_action_that_actually_works() {
+    let tty = Tty::new(38, 12);
+    tty.text("/mo");
+    let first = tty.frame();
+    assert!(first.contains("Tab fill") && !first.contains("? help"), "{first}");
+    assert!(first.contains("…"), "clipped suggestions should be marked: {first}");
+    tty.key("down");
+    let next = tty.frame();
+    assert_ne!(first, next);
+    tty.key("tab");
+    assert!(draft(&tty).starts_with('/') && draft(&tty).ends_with(' '));
+    tty.ui.set_input("a normal draft", false);
+    assert!(tty.frame().contains("Enter send"));
+    tty.ui.set_input("", false);
+    assert!(tty.frame().contains("? help"));
+}
+
+#[tokio::test]
+async fn initial_workspace_banner_stays_short_and_preserves_the_identifying_path_end() {
+    let path = std::path::PathBuf::from(format!("/work/{}/sora-lab", "parent-with-long-name/".repeat(10)));
+    let banner = crate::cli::welcome_banner("goon-demo", "stub", "https://example.invalid/v1", None, &path, "01234567-89ab-cdef-1234-0123456789ab", "readonly");
+    for (cols, height) in [(28, 10), (36, 11), (78, 16), (128, 18)] {
+        let tty = Tty::new(cols, height);
+        tty.ui.set_theme_mode(ThemeMode::None);
+        tty.ui.set_mode("readonly");
+        tty.ui.set_workspace(&path, Some("main"));
+        tty.ui.write(&banner);
+        let frame = tty.frame();
+        for label in ["◆ goon v", "model", "gateway", "workspace", "…", "sora-lab", "/help commands", "read-only"] {
+            assert!(frame.contains(label), "missing {label:?} at {cols}x{height}: {frame}");
+        }
+        if cols >= 78 {
+            assert!(frame.contains("session 01234567"), "{frame}");
+        }
+        assert!(tty.ui.transcript().contains(path.to_str().unwrap()));
+        assert!(rows(&frame).iter().all(|line| visible_length(line) < cols), "{frame}");
+    }
+}
+
+#[tokio::test]
+async fn compact_composer_keeps_status_suggestion_and_workspace_actions_visible() {
+    let tty = Tty::new(38, 12);
+    tty.ui.set_theme_mode(ThemeMode::None);
+    tty.ui.set_workspace(std::path::Path::new("/work/repo"), Some("very/long-branch-name"));
+    tty.ui.set_mode("readonly");
+    tty.ui.set_status("Running");
+    tty.text("/mo");
+    tty.ui.set_notice(Some("Waiting on provider"));
+    let frame = tty.frame();
+    let footer = rows(&frame).pop().unwrap();
+    assert!(frame.contains("Waiting on provider") && frame.contains("› /model"), "{frame}");
+    assert!(footer.contains("read-only") && footer.contains("↑↓ Tab fill") && footer.ends_with("repo"), "{footer}");
+    tty.key("down");
+    let frame = tty.frame();
+    assert!(frame.contains("› /mode  ") && !frame.contains("› /model"), "{frame}");
+    tty.key("tab");
+    assert_eq!(draft(&tty), "/mode ");
+    tty.ui.set_status("Ready");
+    tty.ui.set_notice(None);
+    tty.ui.set_input("", false);
+    let ui = tty.ui.clone();
+    let question = tokio::spawn(async move { ui.question("Value: ", None, false, QuestionOpts { esc_cancels: true, ..Default::default() }).await });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while tty.ui.state.lock().unwrap().pending.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("question opened");
+    let footer = rows(&tty.frame()).pop().unwrap();
+    assert!(footer.contains("Esc cancel") && !footer.contains("read-only"), "{footer}");
+    tty.key("escape");
+    assert!(question.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn compact_guide_pages_resizes_and_returns_to_the_same_transcript() {
+    for alternate in [true, false] {
+        let tty = Tty::with_mode(35, 8, alternate);
+        tty.ui.set_theme_mode(ThemeMode::None);
+        tty.ui.write("before guide\n");
+        let before = tty.frame();
+        assert!(before.contains("Ask goon") && before.contains("? help"), "{before}");
+        tty.text("?");
+        let first = tty.frame();
+        assert!(first.contains("Shortcuts ·") && first.contains("COMPOSE") && !first.contains("before guide"), "{first}");
+        assert_eq!(rows(&first).len(), 8);
+        tty.key("pagedown");
+        assert_ne!(tty.frame(), first);
+        tty.key("end");
+        let end = tty.frame();
+        assert!(end.contains("Quit from an idle prompt"), "{end}");
+        assert!(tty.ui.state.lock().unwrap().shortcuts_open);
+        *tty.size.lock().unwrap() = (16, 4);
+        tty.ui.resize();
+        tty.key("end");
+        let tiny = tty.frame();
+        assert_eq!(rows(&tiny).len(), 4, "{tiny}");
+        assert!(rows(&tiny).iter().all(|s| visible_length(s) < 16), "{tiny}");
+        tty.key("home");
+        assert!(tty.frame().contains("COMPOSE"));
+        tty.key("escape");
+        assert!(!tty.ui.state.lock().unwrap().shortcuts_open);
+        assert_eq!(draft(&tty), "");
+        assert_eq!(tty.cancelled.load(Ordering::SeqCst), 0);
+        *tty.size.lock().unwrap() = (35, 8);
+        tty.ui.resize();
+        assert!(tty.frame().contains("before guide"));
+        tty.text("?x");
+        assert_eq!(draft(&tty), "x", "typing from the guide resumes editing");
+        tty.ui.close();
+    }
 }
 
 #[tokio::test]
@@ -1049,9 +1214,9 @@ async fn picker_tabs_arrows_filtering_enter_and_escape() {
     let picking = spawn(tabs.clone());
     tokio::time::sleep(Duration::from_millis(5)).await;
     let frame = tty.frame();
-    assert_match(&frame, r"Resume {3}This folder 2 {3}All projects 2");
+    assert_match(&frame, r"Resume {3}\[This folder 2\] {3}All projects 2");
     assert_match(&frame, r"› fix checkout");
-    assert_match(&frame, r"enter resume {3}esc cancel");
+    assert_match(&frame, r"Enter resume {3}Esc back");
     tty.key("down");
     tty.key("return");
     assert_eq!(picking.await.unwrap().unwrap().1.id, "b");
@@ -1171,7 +1336,7 @@ async fn minimal_chrome_transient_cleanup_differential_rendering_and_queued_prom
     assert!(regex::Regex::new(r"^╭─+╮$").unwrap().is_match(&lines[n - 4]), "{:?}", lines[n - 4]);
     assert!(regex::Regex::new(r"^│ › Ask goon anything · / commands.*│$").unwrap().is_match(&lines[n - 3]), "{:?}", lines[n - 3]);
     assert!(regex::Regex::new(r"^╰─+╯$").unwrap().is_match(&lines[n - 2]), "{:?}", lines[n - 2]);
-    assert!(lines[n - 1].starts_with("  ? for shortcuts"), "{:?}", lines[n - 1]);
+    assert!(lines[n - 1].contains("? for shortcuts"), "{:?}", lines[n - 1]);
     assert!(lines[n - 1].ends_with("0 tokens   test-model"), "{:?}", lines[n - 1]);
     assert_eq!(visible_length(&lines[n - 3]), visible_length(&lines[n - 4]), "frame edges line up");
     assert!(!frame.contains("Ready ·") && !frame.contains("Queue"));
@@ -2517,6 +2682,7 @@ async fn mention_popup_is_fuzzy_cursor_local_selectable_and_never_submits_on_acc
     let frame = tty.frame();
     assert!(frame.contains("@src/app.rs") && frame.contains("@src/api.rs"), "{frame}");
     tty.key("down");
+    assert!(tty.frame().contains("› @src/app.rs"), "a frame between Down and Tab must preserve the selected file");
     tty.key("tab");
     assert_eq!(draft(&tty), "look @src/app.rs suffix");
     assert!(!tty.ui.has_queued_prompts());
@@ -2567,7 +2733,7 @@ async fn shortcut_help_is_reversible_and_normal_question_marks_still_type() {
     let tty = Tty::new(100, 24);
     tty.text("?");
     assert_eq!(draft(&tty), "");
-    assert!(tty.frame().contains("ctrl+u/k/w/y"));
+    assert!(tty.frame().to_ascii_lowercase().contains("ctrl+u/k/w/y"));
     tty.key("escape");
     assert!(!tty.frame().contains("Shortcuts ·"));
     tty.text("why?");
@@ -4105,4 +4271,87 @@ async fn ultra_narrow_and_4_row_viewports_never_overflow_safe_cols_or_row_count_
             }
         }
     }
+}
+
+#[tokio::test]
+async fn picker_indices_preserve_match_order_across_tabs_and_refresh_before_accept() {
+    let tty = Tty::new(58, 14);
+    let item = |id: &str, label: &str, meta: &str| PickerItem { id: id.into(), label: label.into(), meta: Some(meta.into()), ..Default::default() };
+    let tabs = vec![
+        PickerTab { label: "This folder".into(), items: vec![item("a", "Ngày một", "Docs"), item("b", "Ngày hai", "Code")], empty: None },
+        PickerTab { label: "All".into(), items: vec![item("c", "Ngày ba", "Code"), item("d", "Ngày bốn", "CODE")], empty: None },
+    ];
+    let ui = tty.ui.clone();
+    let picker = tokio::spawn(async move { ui.pick("Resume", tabs, 0, "resume").await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !tty.ui.is_picking() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("picker opened");
+    tty.ui.paste("CODE ngày");
+    assert!(tty.frame().contains("[This folder 1]   All 2"));
+    tty.key("right");
+    tty.key("end");
+    let frame = tty.frame();
+    assert!(frame.contains("› Ngày bốn"), "{frame}");
+    // Clear/filter/Enter in one burst, with no intervening render.
+    tty.ui.key(None, modified("u", true, false, false));
+    tty.ui.paste("ba");
+    tty.key("return");
+    assert_eq!(picker.await.unwrap().map(|(tab, item)| (tab, item.id)), Some((1, "c".into())));
+    tty.ui.close();
+}
+
+/// Repeat locally with `cargo test --lib picker_navigation_benchmark -- --ignored --nocapture`.
+/// Synthetic data only: two tabs, 4,000 sessions each, a 38x12 viewport. No gateway.
+#[tokio::test]
+#[ignore = "manual navigation microbenchmark; no timing assertion in CI"]
+async fn picker_navigation_benchmark() {
+    let tty = Tty::new(38, 12);
+    tty.ui.set_theme_mode(ThemeMode::None);
+    let tabs = ["This folder", "All projects"]
+        .iter()
+        .map(|name| PickerTab {
+            label: name.to_string(),
+            items: (0..4_000)
+                .map(|i| PickerItem {
+                    id: format!("id-{i}"),
+                    label: format!("Session {i}: update a project"),
+                    meta: Some("sample · 2h".into()),
+                    detail: Some(format!("/projects/sample/{i}")),
+                    search: Some("test session sample".into()),
+                })
+                .collect(),
+            empty: None,
+        })
+        .collect();
+    let ui = tty.ui.clone();
+    let picker = tokio::spawn(async move { ui.pick("Resume", tabs, 0, "resume").await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !tty.ui.is_picking() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("picker opened");
+    for filter in ["", "project sample"] {
+        tty.ui.paste(filter);
+        tty.ui.render_now();
+        let mut samples = Vec::new();
+        for _ in 0..7 {
+            let start = std::time::Instant::now();
+            for _ in 0..25 {
+                tty.key("down");
+                tty.ui.render_now();
+            }
+            samples.push(start.elapsed().as_secs_f64() * 1_000_000.0 / 25.0);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("picker navigation: filter={filter:?}, 8000 items/2 tabs, median {:.1} us per Down+frame", samples[3]);
+    }
+    tty.key("escape");
+    assert!(picker.await.unwrap().is_none());
+    tty.ui.close();
 }

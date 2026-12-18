@@ -453,11 +453,15 @@ pub fn quote(text: &str) -> String {
 /// identifiers, file names and ids this code sorts: case-insensitive first, lowercase before
 /// uppercase on ties, then code point order.
 pub fn locale_cmp(a: &str, b: &str) -> Ordering {
-    let fold = |s: &str| -> Vec<char> { s.chars().flat_map(|c| c.to_lowercase()).collect() };
-    let (fa, fb) = (fold(a), fold(b));
+    if a == b {
+        return Ordering::Equal;
+    }
+    fn folded_keys(s: &str) -> impl Iterator<Item = (u8, u32)> + '_ {
+        s.chars().flat_map(char::to_lowercase).map(collation_key)
+    }
     // ICU ignores punctuation at the primary level only for some characters; keep it simple and
     // stable: compare folded strings, then lowercase-first, then raw.
-    match compare_alnum_first(&fa, &fb) {
+    match folded_keys(a).cmp(folded_keys(b)) {
         Ordering::Equal => {}
         other => return other,
     }
@@ -491,18 +495,6 @@ fn collation_key(c: char) -> (u8, u32) {
     } else {
         (1, c as u32)
     }
-}
-
-fn compare_alnum_first(a: &[char], b: &[char]) -> Ordering {
-    for (ca, cb) in a.iter().zip(b.iter()) {
-        let ka = collation_key(*ca);
-        let kb = collation_key(*cb);
-        match ka.cmp(&kb) {
-            Ordering::Equal => continue,
-            other => return other,
-        }
-    }
-    a.len().cmp(&b.len())
 }
 
 /// `new Date().toISOString()`.
@@ -752,6 +744,15 @@ mod tests {
         let mut names = vec!["b", "B", "a", "A", "_x", "1"];
         names.sort_by(|a, b| locale_cmp(a, b));
         assert_eq!(names, vec!["_x", "1", "a", "A", "b", "B"]);
+    }
+
+    #[test]
+    fn collation_preserves_fold_expansions_prefixes_and_raw_ties() {
+        assert!(locale_cmp("İ", "iz").is_lt()); // lowercases to i followed by a combining dot (punctuation) vs z
+        assert!(locale_cmp("i", "İ").is_lt()); // a proper prefix of the lowercased form
+        assert!(locale_cmp("z", "Z").is_lt());
+        assert!(locale_cmp("src/_note", "src/2note").is_lt());
+        assert_eq!(locale_cmp("cập_nhật", "cập_nhật"), Ordering::Equal);
     }
 
     #[test]
